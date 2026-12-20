@@ -1,7 +1,6 @@
 /**
- * Lightweight procedural Web Audio synthesizer for spell casts, impacts,
- * enemy bursts, dashes, telegraphs, and wave transitions. Safe under SSR
- * and locked autoplay policies.
+ * Procedural Web Audio synthesizer for elemental spells (Fireball, Freeze,
+ * Water Ball), steam reactions, spell pickups, wolves, and the Bear Boss roar.
  */
 export class SoundEffects {
   private ctx: AudioContext | null = null;
@@ -9,10 +8,6 @@ export class SoundEffects {
 
   isMuted(): boolean {
     return this.muted;
-  }
-
-  setMuted(next: boolean): void {
-    this.muted = next;
   }
 
   toggleMute(): boolean {
@@ -48,56 +43,132 @@ export class SoundEffects {
     return base * (1 + (Math.random() - 0.5) * 2 * range);
   }
 
-  playCast(): void {
+  playCast(spellId: 'fireball' | 'freeze' | 'waterball'): void {
     const ctx = this.getContext();
     if (!ctx) return;
     const now = ctx.currentTime;
 
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
-    osc.type = 'triangle';
-    const startFreq = this.pitchJitter(640, 0.09);
-    osc.frequency.setValueAtTime(startFreq, now);
-    osc.frequency.exponentialRampToValueAtTime(startFreq * 0.42, now + 0.11);
 
-    gain.gain.setValueAtTime(0.11, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+    if (spellId === 'fireball') {
+      osc.type = 'sawtooth';
+      const f = this.pitchJitter(240, 0.1);
+      osc.frequency.setValueAtTime(f, now);
+      osc.frequency.exponentialRampToValueAtTime(88, now + 0.18);
+      gain.gain.setValueAtTime(0.09, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+    } else if (spellId === 'freeze') {
+      osc.type = 'sine';
+      const f = this.pitchJitter(880, 0.07);
+      osc.frequency.setValueAtTime(f, now);
+      osc.frequency.exponentialRampToValueAtTime(f * 1.45, now + 0.12);
+      gain.gain.setValueAtTime(0.08, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+    } else {
+      osc.type = 'triangle';
+      const f = this.pitchJitter(360, 0.1);
+      osc.frequency.setValueAtTime(f, now);
+      osc.frequency.exponentialRampToValueAtTime(f * 1.7, now + 0.08);
+      osc.frequency.exponentialRampToValueAtTime(190, now + 0.16);
+      gain.gain.setValueAtTime(0.1, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+    }
 
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(now);
-    osc.stop(now + 0.13);
+    osc.stop(now + 0.2);
+  }
 
-    // Soft crystal shimmer overtone
-    const shimmer = ctx.createOscillator();
-    const shimmerGain = ctx.createGain();
-    shimmer.type = 'sine';
-    shimmer.frequency.setValueAtTime(startFreq * 1.9, now);
-    shimmer.frequency.exponentialRampToValueAtTime(startFreq * 1.1, now + 0.09);
-    shimmerGain.gain.setValueAtTime(0.045, now);
-    shimmerGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+  playElementalBurst(kind: 'fire' | 'ice' | 'water' | 'steam'): void {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
 
-    shimmer.connect(shimmerGain);
-    shimmerGain.connect(ctx.destination);
-    shimmer.start(now);
-    shimmer.stop(now + 0.1);
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    if (kind === 'steam') {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(this.pitchJitter(1200, 0.15), now);
+      osc.frequency.exponentialRampToValueAtTime(480, now + 0.15);
+      gain.gain.setValueAtTime(0.055, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    } else if (kind === 'ice') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(this.pitchJitter(1120, 0.08), now);
+      osc.frequency.exponentialRampToValueAtTime(520, now + 0.12);
+      gain.gain.setValueAtTime(0.07, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+    } else if (kind === 'water') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(this.pitchJitter(310, 0.1), now);
+      osc.frequency.exponentialRampToValueAtTime(620, now + 0.07);
+      gain.gain.setValueAtTime(0.07, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+    } else {
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(this.pitchJitter(160, 0.1), now);
+      osc.frequency.exponentialRampToValueAtTime(60, now + 0.16);
+      gain.gain.setValueAtTime(0.075, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+    }
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.18);
+  }
+
+  playPickup(): void {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const notes = [523.25, 659.25, 783.99];
+    notes.forEach((f, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      const t = now + i * 0.06;
+      osc.frequency.setValueAtTime(f, t);
+      gain.gain.setValueAtTime(0.09, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.24);
+    });
+  }
+
+  playBearRoar(): void {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(118, now);
+    osc.frequency.linearRampToValueAtTime(148, now + 0.16);
+    osc.frequency.exponentialRampToValueAtTime(52, now + 0.56);
+    gain.gain.setValueAtTime(0.14, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.6);
   }
 
   playWallHit(): void {
     const ctx = this.getContext();
     if (!ctx) return;
     const now = ctx.currentTime;
-
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'square';
-    const f = this.pitchJitter(240, 0.12);
-    osc.frequency.setValueAtTime(f, now);
+    osc.frequency.setValueAtTime(this.pitchJitter(210, 0.12), now);
     osc.frequency.exponentialRampToValueAtTime(90, now + 0.06);
-
-    gain.gain.setValueAtTime(0.045, now);
+    gain.gain.setValueAtTime(0.04, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
-
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(now);
@@ -108,17 +179,13 @@ export class SoundEffects {
     const ctx = this.getContext();
     if (!ctx) return;
     const now = ctx.currentTime;
-
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sawtooth';
-    const f = this.pitchJitter(290, 0.1);
-    osc.frequency.setValueAtTime(f, now);
+    osc.frequency.setValueAtTime(this.pitchJitter(270, 0.1), now);
     osc.frequency.exponentialRampToValueAtTime(115, now + 0.08);
-
-    gain.gain.setValueAtTime(0.08, now);
+    gain.gain.setValueAtTime(0.075, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
-
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(now);
@@ -129,59 +196,33 @@ export class SoundEffects {
     const ctx = this.getContext();
     if (!ctx) return;
     const now = ctx.currentTime;
-
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'triangle';
     const f = this.pitchJitter(220, 0.08);
     osc.frequency.setValueAtTime(f, now);
-    osc.frequency.exponentialRampToValueAtTime(520, now + 0.07);
-    osc.frequency.exponentialRampToValueAtTime(120, now + 0.22);
-
-    gain.gain.setValueAtTime(0.14, now);
+    osc.frequency.exponentialRampToValueAtTime(480, now + 0.07);
+    osc.frequency.exponentialRampToValueAtTime(110, now + 0.22);
+    gain.gain.setValueAtTime(0.13, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
-
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(now);
     osc.stop(now + 0.25);
   }
 
-  playCrateBreak(): void {
-    const ctx = this.getContext();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(this.pitchJitter(175, 0.1), now);
-    osc.frequency.exponentialRampToValueAtTime(58, now + 0.13);
-
-    gain.gain.setValueAtTime(0.095, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.15);
-  }
-
   playDash(): void {
     const ctx = this.getContext();
     if (!ctx) return;
     const now = ctx.currentTime;
-
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
     osc.frequency.setValueAtTime(210, now);
     osc.frequency.exponentialRampToValueAtTime(520, now + 0.08);
     osc.frequency.exponentialRampToValueAtTime(140, now + 0.16);
-
-    gain.gain.setValueAtTime(0.085, now);
+    gain.gain.setValueAtTime(0.08, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
-
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(now);
@@ -192,16 +233,13 @@ export class SoundEffects {
     const ctx = this.getContext();
     if (!ctx) return;
     const now = ctx.currentTime;
-
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(160, now);
-    osc.frequency.exponentialRampToValueAtTime(52, now + 0.22);
-
+    osc.frequency.setValueAtTime(155, now);
+    osc.frequency.exponentialRampToValueAtTime(50, now + 0.22);
     gain.gain.setValueAtTime(0.16, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
-
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(now);
@@ -255,8 +293,8 @@ export class SoundEffects {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(320, now);
-    osc.frequency.exponentialRampToValueAtTime(510, now + 0.18);
+    osc.frequency.setValueAtTime(300, now);
+    osc.frequency.exponentialRampToValueAtTime(480, now + 0.18);
     gain.gain.setValueAtTime(0.04, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
     osc.connect(gain);

@@ -231,7 +231,7 @@ export function computeEnemySteering(
   let blocked = false;
   for (let i = 0; i < obstacles.length; i++) {
     const obs = obstacles[i];
-    if (obs.kind === 'wall') continue;
+    if (obs.kind === 'fence') continue;
     const expanded: Rect = {
       x: obs.x - enemyRadius * 0.65,
       y: obs.y - enemyRadius * 0.65,

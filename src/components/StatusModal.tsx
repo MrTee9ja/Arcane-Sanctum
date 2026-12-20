@@ -53,9 +53,9 @@ export function StatusModal({ hud, onResume, onRestart, onTitle }: StatusModalPr
           </h2>
           <p className="text-sm text-[#c7bfa8]">
             {isPaused
-              ? 'Take a breath before returning to the courtyard.'
+              ? 'Take a breath before returning to the meadow.'
               : isVictory
-                ? 'Every wave of creatures has been banished.'
+                ? 'The Ember Bear and its pack have been defeated.'
                 : `Reached Wave ${Math.round(hud.wave)} of ${Math.round(hud.maxWaves)}`}
           </p>
         </div>

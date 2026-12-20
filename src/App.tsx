@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { GameHud } from './components/GameHud';
 import { StatusModal } from './components/StatusModal';
 import { TitleScreen } from './components/TitleScreen';
+import { WandModal } from './components/WandModal';
 import { ArcaneGameEngine } from './game/engine';
-import { MAX_WAVES, PLAYER_CONFIG, SPELL_CONFIG, loadBestScore } from './game/rules';
+import { MAX_WAVES, PLAYER_CONFIG, createStarterWand, loadBestScore } from './game/rules';
 import type { HudSnapshot } from './game/types';
 
 function createInitialHud(): HudSnapshot {
@@ -24,7 +25,17 @@ function createInitialHud(): HudSnapshot {
     elapsedSeconds: 0,
     damageTaken: 0,
     waveBanner: null,
-    spellName: SPELL_CONFIG.name,
+    pickupToast: null,
+    wandSlots: createStarterWand(),
+    activeWandIndex: 0,
+    inventory: [],
+    playerBurning: false,
+    playerWet: false,
+    bossHp: 0,
+    bossMaxHp: 0,
+    bossName: null,
+    bossFrozen: false,
+    bossBurning: false,
   };
 }
 
@@ -68,6 +79,10 @@ export default function App() {
     engineRef.current?.pauseGame();
   }, []);
 
+  const handleOpenWand = useCallback(() => {
+    engineRef.current?.openWand();
+  }, []);
+
   const handleTitle = useCallback(() => {
     engineRef.current?.returnToTitle();
   }, []);
@@ -76,12 +91,23 @@ export default function App() {
     engineRef.current?.toggleMute();
   }, []);
 
-  const isModalOpen =
+  const handleEquip = useCallback((uid: string, slot: number) => {
+    engineRef.current?.equipFromInventory(uid, slot);
+  }, []);
+
+  const handleUnequip = useCallback((slot: number) => {
+    engineRef.current?.unequipWandSlot(slot);
+  }, []);
+
+  const handleSwap = useCallback((from: number, to: number) => {
+    engineRef.current?.swapWandSlots(from, to);
+  }, []);
+
+  const isStatusModalOpen =
     hud.phase === 'paused' || hud.phase === 'victory' || hud.phase === 'gameover';
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#12141d]">
-      {/* Isolated live simulation canvas — never unmounts on HUD updates */}
+    <div className="relative h-screen w-screen overflow-hidden bg-[#22281c]">
       <canvas
         ref={canvasRef}
         data-testid="game-canvas"
@@ -101,10 +127,23 @@ export default function App() {
           onToggleMute={handleToggleMute}
           onPause={handlePause}
           onRestart={handleStart}
+          onOpenWand={handleOpenWand}
         />
       )}
 
-      {isModalOpen && (
+      {hud.phase === 'wand' && (
+        <WandModal
+          wandSlots={hud.wandSlots}
+          activeWandIndex={hud.activeWandIndex}
+          inventory={hud.inventory}
+          onEquipFromInventory={handleEquip}
+          onUnequipSlot={handleUnequip}
+          onSwapSlots={handleSwap}
+          onClose={handleResume}
+        />
+      )}
+
+      {isStatusModalOpen && (
         <StatusModal
           hud={hud}
           onResume={handleResume}

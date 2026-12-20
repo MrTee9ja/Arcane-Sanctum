@@ -2,12 +2,25 @@ import {
   ARENA_HEIGHT,
   ARENA_WIDTH,
   ENEMY_SPAWN_POINTS,
+  FIELD_ORIGIN_X,
+  FIELD_ORIGIN_Y,
+  GRID_COLS,
+  GRID_ROWS,
   PLAYER_SPAWN,
+  TILE_H,
+  TILE_SIZE,
   WALL_THICKNESS,
-  createArenaBraziers,
   createArenaObstacles,
+  createFieldGrid,
+  createInitialPickups,
+  tileCenter,
+  worldToTileCoords,
 } from './arena';
 import { SoundEffects } from './audio';
+import {
+  applyElementToTile,
+  resolveEnemyElementInteraction,
+} from './elements';
 import { ParticlePool } from './particles';
 import {
   circleIntersectsCircle,
@@ -24,19 +37,24 @@ import {
   ENEMY_STATS,
   MAX_WAVES,
   PLAYER_CONFIG,
-  SPELL_CONFIG,
+  SPELL_DEFS,
   applyDamageToPlayer,
   buildWaveQueue,
   calculateKillScore,
+  createStarterWand,
+  findNextOccupiedSlot,
   getWaveConfig,
   loadBestScore,
+  moveInventoryToWandSlot,
+  moveWandSlotToInventory,
   saveBestScore,
+  swapWandSlots,
 } from './rules';
 import type {
-  Brazier,
   DashGhost,
   Enemy,
   EnemyKind,
+  FieldTile,
   FloatingText,
   GamePhase,
   HudSnapshot,
@@ -44,9 +62,12 @@ import type {
   Player,
   Projectile,
   SpawnTelegraph,
+  SpellId,
+  SpellItem,
+  SpellPickup,
 } from './types';
 
-const INK_COLOR = '#11121a';
+const INK_COLOR = '#161311';
 
 interface AmbientMote {
   x: number;
@@ -62,12 +83,12 @@ interface AmbientMote {
 export class ArcaneGameEngine {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
-  private readonly floorCanvas: HTMLCanvasElement;
-  private readonly warmGlowCanvas: HTMLCanvasElement;
-  private readonly arcaneGlowCanvas: HTMLCanvasElement;
+  private readonly fireGlowCanvas: HTMLCanvasElement;
+  private readonly frostGlowCanvas: HTMLCanvasElement;
+  private readonly waterGlowCanvas: HTMLCanvasElement;
   private readonly onHudChange: (snapshot: HudSnapshot) => void;
 
-  private readonly particles = new ParticlePool(360);
+  private readonly particles = new ParticlePool(420);
   private readonly sfx = new SoundEffects();
 
   private phase: GamePhase = 'title';
@@ -79,14 +100,14 @@ export class ArcaneGameEngine {
   private lastEmittedPhase: GamePhase | null = null;
   private needsStaticRedraw = true;
 
-  // Juice timers (run in real dt even during hitstop)
+  // Juice timers
   private hitstopTimer = 0;
   private cameraTrauma = 0;
   private camOffsetX = 0;
   private camOffsetY = 0;
   private screenFlashAlpha = 0;
 
-  // Viewport transform (world -> canvas CSS pixels)
+  // Viewport transform
   private viewWidth = 1280;
   private viewHeight = 800;
   private viewScale = 1;
@@ -96,8 +117,9 @@ export class ArcaneGameEngine {
   private resizeObserver: ResizeObserver | null = null;
 
   // World entities
+  private grid: FieldTile[][] = [];
   private obstacles: Obstacle[] = [];
-  private braziers: Brazier[] = [];
+  private pickups: SpellPickup[] = [];
   private player!: Player;
   private enemies: Enemy[] = [];
   private telegraphs: SpawnTelegraph[] = [];
@@ -105,6 +127,11 @@ export class ArcaneGameEngine {
   private floatingTexts: FloatingText[] = [];
   private dashGhosts: DashGhost[] = [];
   private ambientMotes: AmbientMote[] = [];
+
+  // 1 Wand (5 programmable slots) + Spell Inventory
+  private wandSlots: Array<SpellItem | null> = createStarterWand();
+  private activeWandIndex = 0;
+  private inventory: SpellItem[] = [];
 
   // Progression
   private nextId = 1;
@@ -118,10 +145,12 @@ export class ArcaneGameEngine {
   private spawnCursor = 0;
   private waveBanner: string | null = null;
   private waveBannerTimer = 0;
+  private pickupToast: string | null = null;
+  private pickupToastTimer = 0;
   private waveTransitionTimer = 0;
   private defeatDelayTimer = 0;
 
-  // Unified input state
+  // Input state
   private readonly keysHeld = new Set<string>();
   private mouseDown = false;
   private mouseScreenX = 0;
@@ -138,15 +167,12 @@ export class ArcaneGameEngine {
     }
     this.ctx = context;
     this.onHudChange = onHudChange;
-    this.floorCanvas = document.createElement('canvas');
-    this.floorCanvas.width = ARENA_WIDTH;
-    this.floorCanvas.height = ARENA_HEIGHT;
 
-    this.warmGlowCanvas = this.createGlowSprite(128, '251, 146, 60', '245, 158, 11');
-    this.arcaneGlowCanvas = this.createGlowSprite(64, '72, 229, 255', '139, 92, 246');
+    this.fireGlowCanvas = this.createGlowSprite(96, '251, 146, 60', '239, 68, 68');
+    this.frostGlowCanvas = this.createGlowSprite(96, '125, 211, 252', '56, 189, 248');
+    this.waterGlowCanvas = this.createGlowSprite(96, '96, 165, 250', '37, 99, 235');
 
     this.bestScore = loadBestScore();
-    this.bakeFloorTexture();
     this.initAmbientMotes();
     this.resetWorld();
     this.attachListeners();
@@ -190,12 +216,12 @@ export class ArcaneGameEngine {
     this.phase = 'playing';
     this.needsStaticRedraw = true;
     this.syncBodyState();
-    this.triggerWaveBanner(`Wave 1 · Begin`);
+    this.triggerWaveBanner('Wave 1 · Feral Pack');
     this.emitHud(true);
   }
 
   resumeGame(): void {
-    if (this.phase !== 'paused') return;
+    if (this.phase !== 'paused' && this.phase !== 'wand') return;
     this.clearHeldInputs();
     this.phase = 'playing';
     this.needsStaticRedraw = true;
@@ -210,6 +236,56 @@ export class ArcaneGameEngine {
     this.needsStaticRedraw = true;
     this.syncBodyState();
     this.emitHud(true);
+  }
+
+  openWand(): void {
+    if (this.phase !== 'playing' && this.phase !== 'paused') return;
+    this.clearHeldInputs();
+    this.phase = 'wand';
+    this.needsStaticRedraw = true;
+    this.syncBodyState();
+    this.emitHud(true);
+  }
+
+  toggleWand(): void {
+    if (this.phase === 'wand') {
+      this.resumeGame();
+    } else if (this.phase === 'playing') {
+      this.openWand();
+    }
+  }
+
+  equipFromInventory(itemUid: string, targetSlot: number): void {
+    const res = moveInventoryToWandSlot(this.inventory, this.wandSlots, itemUid, targetSlot);
+    this.inventory = res.inventory;
+    this.wandSlots = res.wandSlots;
+    this.ensureActiveSlotValid();
+    this.sfx.playPickup();
+    this.emitHud(true);
+  }
+
+  unequipWandSlot(slotIndex: number): void {
+    const res = moveWandSlotToInventory(this.inventory, this.wandSlots, slotIndex);
+    this.inventory = res.inventory;
+    this.wandSlots = res.wandSlots;
+    this.ensureActiveSlotValid();
+    this.emitHud(true);
+  }
+
+  swapWandSlots(fromSlot: number, toSlot: number): void {
+    this.wandSlots = swapWandSlots(this.wandSlots, fromSlot, toSlot);
+    this.ensureActiveSlotValid();
+    this.emitHud(true);
+  }
+
+  private ensureActiveSlotValid(): void {
+    if (this.wandSlots[this.activeWandIndex] === null) {
+      this.activeWandIndex = findNextOccupiedSlot(this.wandSlots, this.activeWandIndex);
+    }
+    const cur = this.wandSlots[this.activeWandIndex];
+    if (cur && this.player) {
+      this.player.wandGlowColor = SPELL_DEFS[cur.id].color;
+    }
   }
 
   returnToTitle(): void {
@@ -229,25 +305,30 @@ export class ArcaneGameEngine {
     this.emitHud(true);
   }
 
-  getPhase(): GamePhase {
-    return this.phase;
-  }
-
   private syncBodyState(): void {
     const bodyState =
-      this.phase === 'victory' ? 'gameover' : this.phase;
+      this.phase === 'victory'
+        ? 'gameover'
+        : this.phase === 'wand'
+          ? 'paused'
+          : this.phase;
     document.body.dataset.state = bodyState;
   }
 
   private resetWorld(): void {
+    this.grid = createFieldGrid();
     this.obstacles = createArenaObstacles();
-    this.braziers = createArenaBraziers();
+    this.pickups = createInitialPickups();
     this.enemies = [];
     this.telegraphs = [];
     this.projectiles = [];
     this.floatingTexts = [];
     this.dashGhosts = [];
     this.particles.clear();
+
+    this.wandSlots = createStarterWand();
+    this.activeWandIndex = 0;
+    this.inventory = [];
 
     this.player = {
       x: PLAYER_SPAWN.x,
@@ -260,8 +341,12 @@ export class ArcaneGameEngine {
       maxHp: PLAYER_CONFIG.maxHp,
       invulnTimer: 0,
       hitFlash: 0,
+      burnTimer: 0,
+      burnTickTimer: 0,
+      wetTimer: 0,
+      onIce: false,
       castCooldown: 0,
-      castMaxCooldown: SPELL_CONFIG.cooldown,
+      castMaxCooldown: SPELL_DEFS.fireball.cooldown,
       castBufferTimer: 0,
       castRecoil: 0,
       dashCooldown: 0,
@@ -277,6 +362,7 @@ export class ArcaneGameEngine {
       hatLagY: 0,
       ghostHp: PLAYER_CONFIG.maxHp,
       wandGlow: 0,
+      wandGlowColor: SPELL_DEFS.fireball.color,
     };
 
     this.nextId = 1;
@@ -292,6 +378,8 @@ export class ArcaneGameEngine {
     this.defeatDelayTimer = 0;
     this.waveBanner = null;
     this.waveBannerTimer = 0;
+    this.pickupToast = null;
+    this.pickupToastTimer = 0;
     this.waveTransitionTimer = 0;
     this.spawnCursor = 0;
 
@@ -302,28 +390,33 @@ export class ArcaneGameEngine {
     this.wave = waveNum;
     const cfg = getWaveConfig(waveNum);
     this.waveQueue = buildWaveQueue(cfg);
-    this.spawnTimer = 0.45;
+    this.spawnTimer = 0.55;
   }
 
   private triggerWaveBanner(text: string): void {
     this.waveBanner = text;
-    this.waveBannerTimer = 1.9;
+    this.waveBannerTimer = 2.0;
+    this.emitHud(true);
+  }
+
+  private triggerPickupToast(text: string): void {
+    this.pickupToast = text;
+    this.pickupToastTimer = 3.0;
     this.emitHud(true);
   }
 
   private initAmbientMotes(): void {
     this.ambientMotes = [];
-    for (let i = 0; i < 28; i++) {
-      const warm = i % 3 === 0;
+    for (let i = 0; i < 24; i++) {
       this.ambientMotes.push({
         x: WALL_THICKNESS + Math.random() * (ARENA_WIDTH - WALL_THICKNESS * 2),
         y: WALL_THICKNESS + Math.random() * (ARENA_HEIGHT - WALL_THICKNESS * 2),
-        vx: (Math.random() - 0.5) * 14,
-        vy: -8 - Math.random() * 14,
-        size: 1.4 + Math.random() * 2.1,
-        alpha: 0.25 + Math.random() * 0.45,
+        vx: 10 + Math.random() * 14,
+        vy: -4 + Math.random() * 8,
+        size: 1.5 + Math.random() * 2.0,
+        alpha: 0.25 + Math.random() * 0.35,
         phase: Math.random() * Math.PI * 2,
-        color: warm ? '#fbbf24' : '#7dd3fc',
+        color: i % 2 === 0 ? '#fef3c7' : '#fde68a',
       });
     }
   }
@@ -358,7 +451,6 @@ export class ArcaneGameEngine {
     const scaleY = this.viewHeight / ARENA_HEIGHT;
     this.viewScale = Math.min(scaleX, scaleY);
 
-    // On narrow portrait screens, zoom slightly closer to the wizard so gameplay stays crisp.
     if (this.viewWidth < 600) {
       this.viewScale = Math.max(this.viewScale, Math.min(scaleX * 1.45, 0.85));
     }
@@ -391,8 +483,8 @@ export class ArcaneGameEngine {
   private handleKeyDown = (e: KeyboardEvent): void => {
     const code = e.code;
     if (
-      ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code) &&
-      (this.phase === 'playing' || this.phase === 'title')
+      ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Tab'].includes(code) &&
+      (this.phase === 'playing' || this.phase === 'title' || this.phase === 'wand')
     ) {
       e.preventDefault();
     }
@@ -409,8 +501,15 @@ export class ArcaneGameEngine {
       return;
     }
 
+    if ((code === 'Tab' || code === 'KeyI') && !e.repeat) {
+      this.toggleWand();
+      return;
+    }
+
     if ((code === 'Escape' || code === 'KeyP') && !e.repeat) {
-      if (this.phase === 'playing') {
+      if (this.phase === 'wand') {
+        this.resumeGame();
+      } else if (this.phase === 'playing') {
         this.pauseGame();
       } else if (this.phase === 'paused') {
         this.resumeGame();
@@ -419,7 +518,7 @@ export class ArcaneGameEngine {
     }
 
     if (code === 'KeyR' && !e.repeat) {
-      if (this.phase === 'playing' || this.phase === 'paused' || this.phase === 'gameover' || this.phase === 'victory') {
+      if (this.phase !== 'wand') {
         this.startNewGame();
       }
       return;
@@ -430,7 +529,7 @@ export class ArcaneGameEngine {
     this.sfx.unlock();
 
     if (code === 'Space' && !e.repeat) {
-      this.player.castBufferTimer = SPELL_CONFIG.bufferWindow;
+      this.player.castBufferTimer = 0.14;
     }
 
     if ((code === 'ShiftLeft' || code === 'ShiftRight') && !e.repeat) {
@@ -464,7 +563,7 @@ export class ArcaneGameEngine {
     }
     if (e.button === 0) {
       this.mouseDown = true;
-      this.player.castBufferTimer = SPELL_CONFIG.bufferWindow;
+      this.player.castBufferTimer = 0.14;
     }
   };
 
@@ -525,13 +624,10 @@ export class ArcaneGameEngine {
   private update(dt: number): void {
     this.worldTime += dt;
 
-    // Gentle ambient sparks & dust motes on all non-paused frames
-    if (this.phase !== 'paused') {
+    if (this.phase === 'playing') {
       this.updateAmbientMotes(dt);
-      this.updateBrazierSparks(dt);
     }
 
-    // Real-dt visual feedback (hitstop decay, camera shake, flashes)
     this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 2.4);
     const shakeMag = this.cameraTrauma * this.cameraTrauma * 11;
     this.camOffsetX = shakeMag > 0.1 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
@@ -539,9 +635,6 @@ export class ArcaneGameEngine {
     this.screenFlashAlpha = Math.max(0, this.screenFlashAlpha - dt * 3.8);
 
     if (this.phase !== 'playing') {
-      if (this.phase === 'title' || this.phase === 'victory') {
-        this.particles.update(dt * 0.65);
-      }
       return;
     }
 
@@ -559,7 +652,6 @@ export class ArcaneGameEngine {
       return;
     }
 
-    // Hitstop freezes sim physics while particles/shake stay crisp
     if (this.hitstopTimer > 0) {
       this.hitstopTimer -= dt;
       return;
@@ -575,14 +667,23 @@ export class ArcaneGameEngine {
       }
     }
 
-    // Keep pointer world coordinates fresh during camera shake/mobile pan
+    if (this.pickupToastTimer > 0) {
+      this.pickupToastTimer -= dt;
+      if (this.pickupToastTimer <= 0) {
+        this.pickupToast = null;
+        this.emitHud(true);
+      }
+    }
+
     if (this.pointerActive) {
       const world = this.screenToWorld(this.mouseScreenX, this.mouseScreenY);
       this.mouseWorldX = world.x;
       this.mouseWorldY = world.y;
     }
 
+    this.updateFieldGrid(dt);
     this.updatePlayer(dt);
+    this.updatePickups(dt);
     this.updateWaveSpawner(dt);
     this.updateTelegraphs(dt);
     this.updateProjectiles(dt);
@@ -603,34 +704,155 @@ export class ArcaneGameEngine {
   private updateAmbientMotes(dt: number): void {
     for (let i = 0; i < this.ambientMotes.length; i++) {
       const m = this.ambientMotes[i];
-      m.x += (m.vx + Math.sin(this.worldTime * 0.9 + m.phase) * 8) * dt;
-      m.y += m.vy * dt;
-      if (m.y < WALL_THICKNESS) {
-        m.y = ARENA_HEIGHT - WALL_THICKNESS;
-        m.x = WALL_THICKNESS + Math.random() * (ARENA_WIDTH - WALL_THICKNESS * 2);
-      }
-      if (m.x < WALL_THICKNESS) m.x = ARENA_WIDTH - WALL_THICKNESS;
+      m.x += m.vx * dt;
+      m.y += (m.vy + Math.sin(this.worldTime * 1.4 + m.phase) * 6) * dt;
       if (m.x > ARENA_WIDTH - WALL_THICKNESS) m.x = WALL_THICKNESS;
+      if (m.y < WALL_THICKNESS) m.y = ARENA_HEIGHT - WALL_THICKNESS;
+      if (m.y > ARENA_HEIGHT - WALL_THICKNESS) m.y = WALL_THICKNESS;
     }
   }
 
-  private updateBrazierSparks(dt: number): void {
-    if (Math.random() > dt * 14) return;
-    const b = this.braziers[Math.floor(Math.random() * this.braziers.length)];
-    if (!b) return;
-    this.particles.spawn({
-      x: b.x + (Math.random() - 0.5) * 14,
-      y: b.y - 12 + (Math.random() - 0.5) * 8,
-      vx: (Math.random() - 0.5) * 26,
-      vy: -32 - Math.random() * 44,
-      size: 2.2 + Math.random() * 1.8,
-      endSize: 0,
-      maxLife: 0.45 + Math.random() * 0.35,
-      color: Math.random() < 0.5 ? '#fbbf24' : '#fb923c',
-      drag: 1.5,
-      additive: true,
-      shape: 'circle',
-    });
+  private updateFieldGrid(dt: number): void {
+    for (let r = 0; r < GRID_ROWS; r++) {
+      for (let c = 0; c < GRID_COLS; c++) {
+        const tile = this.grid[r][c];
+        if (tile.flashTimer > 0) tile.flashTimer -= dt;
+
+        if (tile.state === 'burning') {
+          tile.burnTimer -= dt;
+          tile.burnSpreadTimer -= dt;
+
+          // Rising sparks & flame embers from burning wheat
+          if (Math.random() < dt * 2.8) {
+            const center = tileCenter(c, r);
+            this.particles.spawn({
+              x: center.x + (Math.random() - 0.5) * 44,
+              y: center.y + (Math.random() - 0.5) * 38,
+              vx: (Math.random() - 0.5) * 20,
+              vy: -28 - Math.random() * 34,
+              size: 2.5 + Math.random() * 2.5,
+              maxLife: 0.45 + Math.random() * 0.25,
+              color: Math.random() < 0.5 ? '#fb923c' : '#fde047',
+              drag: 1.5,
+              additive: true,
+            });
+          }
+
+          // Gently spread fire to one adjacent dry wheat tile
+          if (tile.burnSpreadTimer <= 0) {
+            tile.burnSpreadTimer = 3.2 + Math.random() * 1.8;
+            const dirs = [
+              [1, 0],
+              [-1, 0],
+              [0, 1],
+              [0, -1],
+            ];
+            const d = dirs[Math.floor(Math.random() * dirs.length)];
+            const nr = r + d[1];
+            const nc = c + d[0];
+            if (nr >= 0 && nr < GRID_ROWS && nc >= 0 && nc < GRID_COLS) {
+              const neighbor = this.grid[nr][nc];
+              if (neighbor.state === 'wheat') {
+                applyElementToTile(neighbor, 'fireball');
+              } else if (neighbor.state === 'water' && Math.random() < 0.22) {
+                applyElementToTile(neighbor, 'fireball');
+              }
+            }
+          }
+
+          if (tile.burnTimer <= 0) {
+            tile.state = 'charred';
+            tile.flashTimer = 0.2;
+          }
+        }
+      }
+    }
+  }
+
+  private applyElementInRadius(
+    wx: number,
+    wy: number,
+    radius: number,
+    element: SpellId | 'fire_breath',
+  ): void {
+    let triggeredReaction = false;
+    let reactedSteam = false;
+    let reactedFreeze = false;
+    let reactedWater = false;
+    let reactedFire = false;
+
+    for (let r = 0; r < GRID_ROWS; r++) {
+      for (let c = 0; c < GRID_COLS; c++) {
+        const tile = this.grid[r][c];
+        const center = tileCenter(c, r);
+        if (distance(wx, wy, center.x, center.y) <= radius + 24) {
+          const res = applyElementToTile(tile, element);
+          if (res.changed) {
+            triggeredReaction = true;
+            if (res.reaction === 'extinguish' || res.reaction === 'evaporate' || res.reaction === 'melt') {
+              reactedSteam = true;
+              this.particles.burst(center.x, center.y, 7, {
+                colors: ['#f1f5f9', '#cbd5e1', '#e2e8f0'],
+                speedMin: 24,
+                speedMax: 85,
+                sizeMin: 5,
+                sizeMax: 11,
+                lifeMin: 0.35,
+                lifeMax: 0.65,
+                drag: 2.5,
+              });
+            } else if (res.reaction === 'freeze') {
+              reactedFreeze = true;
+              this.particles.burst(center.x, center.y, 5, {
+                colors: ['#bae6fd', '#38bdf8', '#ffffff'],
+                speedMin: 30,
+                speedMax: 100,
+                sizeMin: 2.5,
+                sizeMax: 5,
+                lifeMin: 0.22,
+                lifeMax: 0.42,
+                additive: true,
+              });
+            } else if (res.reaction === 'refill') {
+              reactedWater = true;
+              this.particles.burst(center.x, center.y, 5, {
+                colors: ['#60a5fa', '#bae6fd', '#3b82f6'],
+                speedMin: 25,
+                speedMax: 90,
+                sizeMin: 3,
+                sizeMax: 6,
+                lifeMin: 0.25,
+                lifeMax: 0.45,
+              });
+            } else if (res.reaction === 'ignite') {
+              reactedFire = true;
+            }
+          }
+        }
+      }
+    }
+
+    // Hay bales can ignite or be extinguished!
+    for (let i = 0; i < this.obstacles.length; i++) {
+      const obs = this.obstacles[i];
+      if (obs.kind !== 'haybale') continue;
+      const ox = obs.x + obs.w / 2;
+      const oy = obs.y + obs.h / 2;
+      if (distance(wx, wy, ox, oy) <= radius + 24) {
+        if (element === 'fireball' || element === 'fire_breath') {
+          obs.burningTimer = Math.max(obs.burningTimer, 5.5);
+        } else if (element === 'freeze' || element === 'waterball') {
+          obs.burningTimer = 0;
+        }
+      }
+    }
+
+    if (triggeredReaction) {
+      if (reactedSteam) this.sfx.playElementalBurst('steam');
+      else if (reactedFreeze) this.sfx.playElementalBurst('ice');
+      else if (reactedWater) this.sfx.playElementalBurst('water');
+      else if (reactedFire) this.sfx.playElementalBurst('fire');
+    }
   }
 
   private updatePlayer(dt: number): void {
@@ -644,15 +866,47 @@ export class ArcaneGameEngine {
     p.dashCooldown = Math.max(0, p.dashCooldown - dt);
     p.dashBufferTimer = Math.max(0, p.dashBufferTimer - dt);
     p.wandGlow = Math.max(0, p.wandGlow - dt * 3.5);
+    p.wetTimer = Math.max(0, p.wetTimer - dt);
 
-    // Trailing ghost health bar settles smoothly behind actual HP
     if (p.ghostHp > p.hp) {
       p.ghostHp = Math.max(p.hp, p.ghostHp - dt * 1.4);
     } else {
       p.ghostHp = p.hp;
     }
 
-    // Gather directional input
+    // Tile underfoot interaction (ice glide, water soak, burning ground)
+    const under = worldToTileCoords(p.x, p.y);
+    const tile = under ? this.grid[under.row][under.col] : null;
+    p.onIce = tile?.state === 'ice';
+    if (tile?.state === 'water') {
+      p.wetTimer = 2.0;
+      p.burnTimer = 0;
+    } else if (tile?.state === 'burning' && p.dashTimer <= 0) {
+      p.burnTimer = Math.max(p.burnTimer, 1.4);
+    }
+
+    if (p.burnTimer > 0) {
+      p.burnTimer -= dt;
+      p.burnTickTimer -= dt;
+      if (Math.random() < dt * 10) {
+        this.particles.spawn({
+          x: p.x + (Math.random() - 0.5) * 18,
+          y: p.y - 6 + (Math.random() - 0.5) * 16,
+          vx: (Math.random() - 0.5) * 20,
+          vy: -36,
+          size: 2.8,
+          maxLife: 0.32,
+          color: Math.random() < 0.5 ? '#fb923c' : '#fde047',
+          additive: true,
+        });
+      }
+      if (p.burnTickTimer <= 0) {
+        p.burnTickTimer = PLAYER_CONFIG.burnTickInterval;
+        this.damagePlayer(PLAYER_CONFIG.burnDamagePerTick, p.x, p.y + 12, false);
+      }
+    }
+
+    // Input direction
     let ix = 0;
     let iy = 0;
     if (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp')) iy -= 1;
@@ -662,14 +916,12 @@ export class ArcaneGameEngine {
 
     const inputDir = normalizeVec(ix, iy);
 
-    // Aim toward mouse cursor (or movement direction if pointer has never moved)
     if (this.pointerActive) {
       p.aimAngle = Math.atan2(this.mouseWorldY - p.y, this.mouseWorldX - p.x);
     } else if (inputDir.x !== 0 || inputDir.y !== 0) {
       p.aimAngle = Math.atan2(inputDir.y, inputDir.x);
     }
 
-    // Buffered Dash trigger
     if (p.dashBufferTimer > 0 && p.dashCooldown <= 0 && p.dashTimer <= 0) {
       p.dashBufferTimer = 0;
       p.dashTimer = PLAYER_CONFIG.dashDuration;
@@ -687,26 +939,12 @@ export class ArcaneGameEngine {
       p.squashX = 1.24;
       p.squashY = 0.78;
       this.sfx.playDash();
-      this.particles.burst(p.x, p.y, 10, {
-        colors: ['#48e5ff', '#a78bfa', '#e0f2fe'],
-        speedMin: 60,
-        speedMax: 165,
-        sizeMin: 2.5,
-        sizeMax: 5.5,
-        lifeMin: 0.22,
-        lifeMax: 0.4,
-        additive: true,
-        shape: 'spark',
-        baseAngle: Math.atan2(-p.dashDirY, -p.dashDirX),
-        spread: Math.PI * 0.9,
-      });
     }
 
     if (p.dashTimer > 0) {
       p.dashTimer -= dt;
       p.vx = p.dashDirX * PLAYER_CONFIG.dashSpeed;
       p.vy = p.dashDirY * PLAYER_CONFIG.dashSpeed;
-
       this.dashGhosts.push({
         x: p.x,
         y: p.y,
@@ -715,9 +953,12 @@ export class ArcaneGameEngine {
         aimAngle: p.aimAngle,
       });
     } else {
-      const targetVx = inputDir.x * PLAYER_CONFIG.moveSpeed;
-      const targetVy = inputDir.y * PLAYER_CONFIG.moveSpeed;
-      const blend = 1 - Math.exp(-(inputDir.x !== 0 || inputDir.y !== 0 ? PLAYER_CONFIG.accel : PLAYER_CONFIG.drag) * dt);
+      const speedMult = p.onIce ? 1.18 : tile?.state === 'water' ? 0.86 : 1.0;
+      const accel = p.onIce ? 4.5 : PLAYER_CONFIG.accel;
+      const drag = p.onIce ? 2.4 : PLAYER_CONFIG.drag;
+      const targetVx = inputDir.x * PLAYER_CONFIG.moveSpeed * speedMult;
+      const targetVy = inputDir.y * PLAYER_CONFIG.moveSpeed * speedMult;
+      const blend = 1 - Math.exp(-(inputDir.x !== 0 || inputDir.y !== 0 ? accel : drag) * dt);
       p.vx += (targetVx - p.vx) * blend;
       p.vy += (targetVy - p.vy) * blend;
     }
@@ -727,86 +968,108 @@ export class ArcaneGameEngine {
     p.x += p.vx * dt;
     p.y += p.vy * dt;
 
-    // Resolve sliding collisions against walls, pillars, barricades, and crates
     const resolved = resolveCircleObstacles(p.x, p.y, p.radius, this.obstacles);
-    p.x = resolved.x;
-    p.y = resolved.y;
+    p.x = clamp(resolved.x, WALL_THICKNESS + p.radius, ARENA_WIDTH - WALL_THICKNESS - p.radius);
+    p.y = clamp(resolved.y, WALL_THICKNESS + p.radius, ARENA_HEIGHT - WALL_THICKNESS - p.radius);
 
-    // Keep player inside outer playable rectangle defensively
-    p.x = clamp(p.x, WALL_THICKNESS + p.radius, ARENA_WIDTH - WALL_THICKNESS - p.radius);
-    p.y = clamp(p.y, WALL_THICKNESS + p.radius, ARENA_HEIGHT - WALL_THICKNESS - p.radius);
+    p.walkDistance += Math.hypot(p.x - prevX, p.y - prevY);
 
-    const moved = Math.hypot(p.x - prevX, p.y - prevY);
-    p.walkDistance += moved;
-
-    // Secondary motion: floppy hat tip lags gently behind player velocity
     const targetLagX = clamp(-p.vx * 0.032, -9, 9);
     const targetLagY = clamp(-p.vy * 0.032, -9, 9);
     p.hatLagX += (targetLagX - p.hatLagX) * (1 - Math.exp(-12 * dt));
     p.hatLagY += (targetLagY - p.hatLagY) * (1 - Math.exp(-12 * dt));
 
-    // Recover squash/stretch exponentially
     const squashRecover = 1 - Math.exp(-14 * dt);
     p.squashX += (1 - p.squashX) * squashRecover;
     p.squashY += (1 - p.squashY) * squashRecover;
 
-    // Held or buffered Arcane Bolt cast
     const wantsCast = this.mouseDown || this.keysHeld.has('Space') || p.castBufferTimer > 0;
     if (wantsCast && p.castCooldown <= 0 && p.dashTimer <= 0) {
-      this.castArcaneBolt();
+      this.castFromWand();
     }
   }
 
-  private castArcaneBolt(): void {
+  private updatePickups(dt: number): void {
     const p = this.player;
-    p.castCooldown = p.castMaxCooldown;
+    for (let i = 0; i < this.pickups.length; i++) {
+      const pk = this.pickups[i];
+      if (pk.collected) continue;
+      pk.bobPhase += dt * 3.4;
+
+      if (distance(p.x, p.y, pk.x, pk.y) <= p.radius + 26) {
+        pk.collected = true;
+        const def = SPELL_DEFS[pk.spellId];
+        this.inventory.push({ uid: pk.uid, id: pk.spellId });
+        this.sfx.playPickup();
+        this.particles.burst(pk.x, pk.y, 16, {
+          colors: [def.color, def.accentColor, '#ffffff'],
+          speedMin: 40,
+          speedMax: 150,
+          sizeMin: 2.8,
+          sizeMax: 5.5,
+          lifeMin: 0.25,
+          lifeMax: 0.5,
+          additive: true,
+        });
+        this.floatingTexts.push({
+          x: pk.x,
+          y: pk.y - 26,
+          vy: -56,
+          text: `+${def.name}`,
+          color: def.accentColor,
+          life: 1.0,
+          maxLife: 1.0,
+          scale: 1.05,
+        });
+        this.triggerPickupToast(`Picked up ${def.name} · Press Tab to open Wand`);
+        this.emitHud(true);
+      }
+    }
+  }
+
+  private castFromWand(): void {
+    this.ensureActiveSlotValid();
+    const slotItem = this.wandSlots[this.activeWandIndex];
+    if (!slotItem) return;
+
+    const def = SPELL_DEFS[slotItem.id];
+    const p = this.player;
+    p.castCooldown = def.cooldown;
+    p.castMaxCooldown = def.cooldown;
     p.castBufferTimer = 0;
     p.castRecoil = 1;
     p.wandGlow = 1;
+    p.wandGlowColor = def.color;
     p.squashX = 1.09;
     p.squashY = 0.92;
 
     const dirX = Math.cos(p.aimAngle);
     const dirY = Math.sin(p.aimAngle);
-    const muzzleDist = 32;
-    const mx = p.x + dirX * muzzleDist;
-    const my = p.y - 6 + dirY * muzzleDist;
+    const mx = p.x + dirX * 32;
+    const my = p.y - 6 + dirY * 32;
 
     this.projectiles.push({
       id: this.nextId++,
+      spellId: slotItem.id,
       x: mx,
       y: my,
       prevX: p.x + dirX * 14,
       prevY: p.y - 6 + dirY * 14,
-      vx: dirX * SPELL_CONFIG.speed,
-      vy: dirY * SPELL_CONFIG.speed,
-      radius: SPELL_CONFIG.radius,
-      damage: SPELL_CONFIG.damage,
-      knockback: SPELL_CONFIG.knockback,
-      life: SPELL_CONFIG.maxLife,
-      maxLife: SPELL_CONFIG.maxLife,
+      vx: dirX * def.speed,
+      vy: dirY * def.speed,
+      radius: def.radius,
+      damage: def.damage,
+      knockback: def.knockback,
+      aoeRadius: def.aoeRadius,
+      life: def.maxLife,
+      maxLife: def.maxLife,
       trail: [{ x: mx, y: my }],
     });
 
-    // Subtle wand muzzle ring + directional arcane sparks
-    this.particles.spawn({
-      x: mx,
-      y: my,
-      vx: dirX * 18,
-      vy: dirY * 18,
-      size: 5,
-      endSize: 18,
-      maxLife: 0.16,
-      color: '#67e8f9',
-      drag: 6,
-      additive: true,
-      shape: 'ring',
-    });
-
     this.particles.burst(mx, my, 6, {
-      colors: ['#ffffff', '#48e5ff', '#a78bfa'],
-      speedMin: 60,
-      speedMax: 185,
+      colors: [def.accentColor, def.color, '#ffffff'],
+      speedMin: 55,
+      speedMax: 165,
       sizeMin: 2.2,
       sizeMax: 4.5,
       lifeMin: 0.14,
@@ -814,11 +1077,15 @@ export class ArcaneGameEngine {
       additive: true,
       shape: 'spark',
       baseAngle: p.aimAngle,
-      spread: 0.85,
+      spread: 0.9,
     });
 
     this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.08);
-    this.sfx.playCast();
+    this.sfx.playCast(slotItem.id);
+
+    // Advance cyclically to the next slotted spell on the 5-slot wand!
+    this.activeWandIndex = findNextOccupiedSlot(this.wandSlots, this.activeWandIndex);
+    this.emitHud(true);
   }
 
   private updateWaveSpawner(dt: number): void {
@@ -847,14 +1114,16 @@ export class ArcaneGameEngine {
       }
 
       if (this.waveTransitionTimer <= 0) {
-        this.waveTransitionTimer = 1.45;
+        this.waveTransitionTimer = 1.65;
         this.sfx.playWaveClear();
         this.triggerWaveBanner(`Wave ${this.wave} Cleared`);
       } else {
         this.waveTransitionTimer -= dt;
         if (this.waveTransitionTimer <= 0) {
           this.beginWave(this.wave + 1);
-          this.triggerWaveBanner(`Wave ${this.wave}`);
+          this.triggerWaveBanner(
+            this.wave === 3 ? 'Final Boss · Ember Bear' : `Wave ${this.wave} · Larger Pack`,
+          );
         }
       }
     }
@@ -866,7 +1135,7 @@ export class ArcaneGameEngine {
       ENEMY_SPAWN_POINTS,
       this.player.x,
       this.player.y,
-      250,
+      kind === 'bear' ? 290 : 230,
       stats.radius + 10,
       this.obstacles,
       this.spawnCursor++,
@@ -877,8 +1146,8 @@ export class ArcaneGameEngine {
       kind,
       x: pt.x,
       y: pt.y,
-      timer: 0.85,
-      duration: 0.85,
+      timer: kind === 'bear' ? 1.15 : 0.85,
+      duration: kind === 'bear' ? 1.15 : 0.85,
       radius: stats.radius,
     });
   }
@@ -916,41 +1185,48 @@ export class ArcaneGameEngine {
       facingX: 1,
       facingY: 0,
       avoidBias: this.nextId % 2 === 0 ? 1 : -1,
+      burnTimer: 0,
+      burnTickTimer: 0.6,
+      freezeTimer: 0,
+      wetTimer: 0,
       windupTimer: 0,
       windupDuration: stats.windupDuration,
-      attackCooldown: 0.35 + Math.random() * 0.4,
+      attackCooldown: 0.4 + Math.random() * 0.4,
       lungeTimer: 0,
       lungeDirX: 0,
       lungeDirY: 0,
+      breathWindupTimer: 0,
+      breathActiveTimer: 0,
+      breathCooldown: 2.8,
+      breathAngle: 0,
+      breathSweepDir: 1,
       koTimer: 0,
-      koDuration: 0.3,
-      squashX: 1.25,
-      squashY: 0.72,
+      koDuration: kind === 'bear' ? 0.65 : 0.34,
+      squashX: 1.24,
+      squashY: 0.74,
       orbitPhase: Math.random() * Math.PI * 2,
     });
 
-    const colors =
-      kind === 'slime'
-        ? ['#34d399', '#10b981', '#a7f3d0']
-        : kind === 'wisp'
-          ? ['#fb7185', '#fb923c', '#fde68a']
-          : ['#a78bfa', '#7c3aed', '#ddd6fe'];
+    if (kind === 'bear') {
+      this.sfx.playBearRoar();
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.55);
+    }
 
-    this.particles.burst(x, y, 12, {
-      colors,
+    this.particles.burst(x, y, kind === 'bear' ? 24 : 10, {
+      colors: kind === 'bear' ? ['#fb923c', '#92400e', '#fde047'] : ['#d6d3d1', '#78716c', '#fef3c7'],
       speedMin: 40,
-      speedMax: 130,
-      sizeMin: 2.5,
-      sizeMax: 5.5,
+      speedMax: 160,
+      sizeMin: 3,
+      sizeMax: 7,
       lifeMin: 0.25,
-      lifeMax: 0.45,
-      additive: true,
+      lifeMax: 0.5,
     });
   }
 
   private updateProjectiles(dt: number): void {
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const b = this.projectiles[i];
+      const def = SPELL_DEFS[b.spellId];
       b.prevX = b.x;
       b.prevY = b.y;
       b.x += b.vx * dt;
@@ -960,29 +1236,38 @@ export class ArcaneGameEngine {
       b.trail.push({ x: b.x, y: b.y });
       if (b.trail.length > 9) b.trail.shift();
 
-      // Trailing stardust spark
-      if (Math.random() < 0.72) {
+      // Continuous ground interaction along flight path for Fireball / Freeze / Water Ball
+      const coord = worldToTileCoords(b.x, b.y);
+      if (coord) {
+        const tile = this.grid[coord.row][coord.col];
+        if (b.spellId === 'fireball' && (tile.state === 'wheat' || tile.state === 'water' || tile.state === 'ice')) {
+          this.applyElementInRadius(b.x, b.y, 26, 'fireball');
+        } else if (b.spellId === 'freeze' && (tile.state === 'burning' || tile.state === 'water')) {
+          this.applyElementInRadius(b.x, b.y, 32, 'freeze');
+        } else if (b.spellId === 'waterball' && (tile.state === 'burning' || tile.state === 'dry_bed')) {
+          this.applyElementInRadius(b.x, b.y, 32, 'waterball');
+        }
+      }
+
+      if (Math.random() < 0.7) {
         this.particles.spawn({
-          x: b.x + (Math.random() - 0.5) * 6,
-          y: b.y + (Math.random() - 0.5) * 6,
+          x: b.x + (Math.random() - 0.5) * 8,
+          y: b.y + (Math.random() - 0.5) * 8,
           vx: -b.vx * 0.08 + (Math.random() - 0.5) * 35,
           vy: -b.vy * 0.08 + (Math.random() - 0.5) * 35,
-          size: 2.4 + Math.random() * 2,
-          endSize: 0,
-          maxLife: 0.16 + Math.random() * 0.12,
-          color: Math.random() < 0.55 ? '#48e5ff' : '#a78bfa',
-          drag: 5,
+          size: 2.6 + Math.random() * 2.4,
+          maxLife: 0.18 + Math.random() * 0.14,
+          color: Math.random() < 0.55 ? def.color : def.accentColor,
           additive: true,
-          shape: 'circle',
         });
       }
 
       if (b.life <= 0) {
+        this.triggerSpellImpact(b);
         this.projectiles.splice(i, 1);
         continue;
       }
 
-      // Check obstacle collisions (exact swept segment prevents tunneling)
       let hitWall = false;
       for (let j = this.obstacles.length - 1; j >= 0; j--) {
         const obs = this.obstacles[j];
@@ -993,7 +1278,7 @@ export class ArcaneGameEngine {
           h: obs.h + b.radius,
         };
         if (segmentIntersectsAABB(b.prevX, b.prevY, b.x, b.y, expanded)) {
-          this.handleProjectileObstacleHit(b, obs, j);
+          this.triggerSpellImpact(b, obs, j);
           hitWall = true;
           break;
         }
@@ -1003,13 +1288,12 @@ export class ArcaneGameEngine {
         continue;
       }
 
-      // Check enemy collisions
       let hitEnemy = false;
       for (let j = 0; j < this.enemies.length; j++) {
         const e = this.enemies[j];
         if (e.koTimer > 0) continue;
-        if (circleIntersectsCircle(b.x, b.y, b.radius + 3, e.x, e.y, e.radius)) {
-          this.handleProjectileEnemyHit(b, e);
+        if (circleIntersectsCircle(b.x, b.y, b.radius + 4, e.x, e.y, e.radius)) {
+          this.triggerSpellImpact(b, undefined, undefined, e);
           hitEnemy = true;
           break;
         }
@@ -1020,38 +1304,43 @@ export class ArcaneGameEngine {
     }
   }
 
-  private handleProjectileObstacleHit(b: Projectile, obs: Obstacle, obsIndex: number): void {
-    const impactAngle = Math.atan2(-b.vy, -b.vx);
+  private triggerSpellImpact(
+    b: Projectile,
+    obs?: Obstacle,
+    obsIndex?: number,
+    directEnemy?: Enemy,
+  ): void {
+    const def = SPELL_DEFS[b.spellId];
+
+    // Elemental terrain burst around impact point!
+    this.applyElementInRadius(b.x, b.y, b.aoeRadius, b.spellId);
 
     this.particles.spawn({
       x: b.x,
       y: b.y,
       vx: 0,
       vy: 0,
-      size: 6,
-      endSize: 22,
-      maxLife: 0.18,
-      color: '#67e8f9',
-      drag: 8,
+      size: 10,
+      endSize: b.aoeRadius * 0.9,
+      maxLife: 0.24,
+      color: def.color,
+      drag: 5,
       additive: true,
       shape: 'ring',
     });
 
-    this.particles.burst(b.x, b.y, 10, {
-      colors: ['#e0f2fe', '#48e5ff', '#94a3b8'],
+    this.particles.burst(b.x, b.y, 14, {
+      colors: [def.accentColor, def.color, '#ffffff'],
       speedMin: 60,
       speedMax: 210,
-      sizeMin: 2.2,
-      sizeMax: 4.6,
-      lifeMin: 0.16,
-      lifeMax: 0.34,
+      sizeMin: 2.8,
+      sizeMax: 6,
+      lifeMin: 0.18,
+      lifeMax: 0.4,
       additive: true,
-      shape: 'spark',
-      baseAngle: impactAngle,
-      spread: Math.PI * 0.9,
     });
 
-    if (obs.destructible) {
+    if (obs && obs.destructible && obsIndex !== undefined) {
       obs.hp -= b.damage;
       obs.hitFlash = 0.08;
       if (obs.hp <= 0) {
@@ -1059,49 +1348,106 @@ export class ArcaneGameEngine {
         const cy = obs.y + obs.h / 2;
         this.obstacles.splice(obsIndex, 1);
         this.particles.burst(cx, cy, 16, {
-          colors: ['#b45309', '#92400e', '#d97706', '#78350f'],
-          speedMin: 70,
-          speedMax: 220,
+          colors: ['#eab308', '#ca8a04', '#a16207', '#fef08a'],
+          speedMin: 60,
+          speedMax: 200,
           sizeMin: 4,
           sizeMax: 8,
-          lifeMin: 0.25,
-          lifeMax: 0.55,
+          lifeMin: 0.28,
+          lifeMax: 0.56,
           shape: 'shard',
-          drag: 5,
         });
-        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.16);
-        this.sfx.playCrateBreak();
-        return;
       }
     }
 
-    this.sfx.playWallHit();
+    // Apply damage + elemental reaction to enemies hit (direct + small splash!)
+    const hitDir = normalizeVec(b.vx, b.vy);
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (e.koTimer > 0) continue;
+      const isDirect = e === directEnemy;
+      const splashDist = distance(b.x, b.y, e.x, e.y);
+      if (!isDirect && splashDist > b.aoeRadius + e.radius * 0.6) continue;
+
+      const react = resolveEnemyElementInteraction(b.spellId, {
+        burnTimer: e.burnTimer,
+        freezeTimer: e.freezeTimer,
+        wetTimer: e.wetTimer,
+      });
+
+      e.burnTimer = react.burnTimer;
+      e.freezeTimer = react.freezeTimer;
+      e.wetTimer = react.wetTimer;
+
+      // Cancel bear breath if frozen!
+      if (e.freezeTimer > 0 && e.kind === 'bear') {
+        e.breathWindupTimer = 0;
+        e.breathActiveTimer = 0;
+      }
+
+      const baseDmg = isDirect ? b.damage : Math.round(b.damage * 0.5);
+      const totalDmg = baseDmg + (isDirect ? react.damageBonus : Math.round(react.damageBonus * 0.5));
+      this.damageEnemy(e, totalDmg, hitDir.x, hitDir.y, b.knockback, isDirect ? react.reactionLabel : null, def.accentColor);
+    }
+
+    if (obs && !directEnemy) {
+      this.sfx.playWallHit();
+    } else if (b.spellId === 'fireball') {
+      this.sfx.playElementalBurst('fire');
+    } else if (b.spellId === 'freeze') {
+      this.sfx.playElementalBurst('ice');
+    } else {
+      this.sfx.playElementalBurst('water');
+    }
   }
 
-  private handleProjectileEnemyHit(b: Projectile, e: Enemy): void {
-    const dir = normalizeVec(b.vx, b.vy);
-    e.hp -= b.damage;
+  private damageEnemy(
+    e: Enemy,
+    amount: number,
+    dirX: number,
+    dirY: number,
+    knockback: number,
+    label: string | null,
+    labelColor: string,
+  ): void {
+    e.hp -= amount;
     e.hitFlash = 0.065;
-    e.vx += dir.x * (b.knockback / (e.kind === 'brute' ? 2.1 : 1));
-    e.vy += dir.y * (b.knockback / (e.kind === 'brute' ? 2.1 : 1));
-    e.squashX = 1.24;
-    e.squashY = 0.78;
+    const kbScale = e.kind === 'bear' ? 0.25 : 1;
+    e.vx += dirX * knockback * kbScale;
+    e.vy += dirY * knockback * kbScale;
+    e.squashX = 1.18;
+    e.squashY = 0.82;
 
     this.floatingTexts.push({
       x: e.x + (Math.random() - 0.5) * 14,
       y: e.y - e.radius - 10,
-      vy: -68,
-      text: String(b.damage),
-      color: '#e0f2fe',
-      life: 0.52,
-      maxLife: 0.52,
+      vy: -64,
+      text: String(Math.round(amount)),
+      color: '#f8fafc',
+      life: 0.5,
+      maxLife: 0.5,
       scale: 1,
     });
+
+    if (label) {
+      this.floatingTexts.push({
+        x: e.x,
+        y: e.y - e.radius - 28,
+        vy: -48,
+        text: label,
+        color: labelColor,
+        life: 0.68,
+        maxLife: 0.68,
+        scale: 0.92,
+      });
+    }
 
     if (e.hp <= 0) {
       e.koTimer = e.koDuration;
       e.windupTimer = 0;
       e.lungeTimer = 0;
+      e.breathActiveTimer = 0;
+      e.breathWindupTimer = 0;
       this.kills += 1;
       const gained = calculateKillScore(e.scoreValue, this.wave);
       this.score += gained;
@@ -1109,69 +1455,75 @@ export class ArcaneGameEngine {
         this.bestScore = saveBestScore(this.score);
       }
 
-      this.hitstopTimer = e.kind === 'brute' ? 0.065 : 0.036;
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + (e.kind === 'brute' ? 0.48 : 0.28));
+      this.hitstopTimer = e.kind === 'bear' ? 0.08 : 0.032;
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + (e.kind === 'bear' ? 0.72 : 0.24));
 
-      const burstColors =
-        e.kind === 'slime'
-          ? ['#34d399', '#6ee7b7', '#059669', '#ecfdf5']
-          : e.kind === 'wisp'
-            ? ['#fb7185', '#fb923c', '#fde68a', '#fff7ed']
-            : ['#a78bfa', '#c4b5fd', '#7c3aed', '#f5f3ff'];
-
-      this.particles.spawn({
-        x: e.x,
-        y: e.y,
-        vx: 0,
-        vy: 0,
-        size: e.radius * 0.5,
-        endSize: e.radius * 2.2,
-        maxLife: 0.28,
-        color: burstColors[0],
-        drag: 4,
-        additive: true,
-        shape: 'ring',
-      });
-
-      this.particles.burst(e.x, e.y, e.kind === 'brute' ? 28 : 18, {
-        colors: burstColors,
+      this.particles.burst(e.x, e.y, e.kind === 'bear' ? 32 : 16, {
+        colors: e.kind === 'bear' ? ['#fb923c', '#fde047', '#78350f', '#ffffff'] : ['#d6d3d1', '#78716c', '#ef4444', '#fef3c7'],
         speedMin: 75,
         speedMax: 270,
         sizeMin: 3,
-        sizeMax: e.kind === 'brute' ? 8 : 6,
-        lifeMin: 0.22,
-        lifeMax: 0.55,
+        sizeMax: e.kind === 'bear' ? 9 : 6,
+        lifeMin: 0.25,
+        lifeMax: 0.6,
         additive: true,
-        shape: 'circle',
       });
 
       this.floatingTexts.push({
         x: e.x,
-        y: e.y - e.radius - 28,
-        vy: -52,
+        y: e.y - e.radius - 42,
+        vy: -46,
         text: `+${gained}`,
-        color: '#fbbf24',
-        life: 0.72,
-        maxLife: 0.72,
-        scale: 1.08,
+        color: '#f5d07a',
+        life: 0.85,
+        maxLife: 0.85,
+        scale: e.kind === 'bear' ? 1.3 : 1.05,
       });
 
       this.sfx.playEnemyKill();
       this.emitHud(true);
     } else {
-      this.particles.burst(b.x, b.y, 8, {
-        colors: ['#48e5ff', '#a78bfa', '#ffffff'],
-        speedMin: 60,
-        speedMax: 180,
-        sizeMin: 2.2,
-        sizeMax: 4.5,
-        lifeMin: 0.14,
-        lifeMax: 0.3,
-        additive: true,
-        shape: 'spark',
-      });
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.11);
       this.sfx.playEnemyHit();
+    }
+  }
+
+  private damagePlayer(amount: number, srcX: number, srcY: number, knock = true): void {
+    const p = this.player;
+    const dmgResult = applyDamageToPlayer(p.hp, amount, p.invulnTimer);
+    if (!dmgResult.damaged) return;
+
+    p.hp = dmgResult.hp;
+    p.invulnTimer = PLAYER_CONFIG.invulnOnHit;
+    p.hitFlash = 0.16;
+    this.damageTaken += amount;
+    this.screenFlashAlpha = 0.42;
+    this.hitstopTimer = 0.055;
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.56);
+
+    if (knock) {
+      const k = normalizeVec(p.x - srcX, p.y - srcY);
+      p.vx += k.x * 320;
+      p.vy += k.y * 320;
+    }
+
+    this.particles.burst(p.x, p.y, 14, {
+      colors: ['#ef4444', '#fca5a5', '#fee2e2'],
+      speedMin: 65,
+      speedMax: 220,
+      sizeMin: 2.8,
+      sizeMax: 5.5,
+      lifeMin: 0.2,
+      lifeMax: 0.42,
+      additive: true,
+    });
+
+    this.sfx.playPlayerHit();
+    this.emitHud(true);
+
+    if (dmgResult.isDead) {
+      this.sfx.playDefeat();
+      this.defeatDelayTimer = 0.55;
+      this.clearHeldInputs();
     }
   }
 
@@ -1182,16 +1534,61 @@ export class ArcaneGameEngine {
       const e = this.enemies[i];
       e.hitFlash = Math.max(0, e.hitFlash - dt);
       e.attackCooldown = Math.max(0, e.attackCooldown - dt);
+      e.breathCooldown = Math.max(0, e.breathCooldown - dt);
+      e.wetTimer = Math.max(0, e.wetTimer - dt);
 
       if (e.koTimer > 0) {
         e.koTimer -= dt;
         e.x += e.vx * dt;
         e.y += e.vy * dt;
-        e.vx *= Math.exp(-8 * dt);
-        e.vy *= Math.exp(-8 * dt);
+        e.vx *= Math.exp(-7 * dt);
+        e.vy *= Math.exp(-7 * dt);
         if (e.koTimer <= 0) {
           this.enemies.splice(i, 1);
         }
+        continue;
+      }
+
+      // Tile interactions under enemy feet
+      const under = worldToTileCoords(e.x, e.y);
+      const tile = under ? this.grid[under.row][under.col] : null;
+      if (tile?.state === 'burning') {
+        e.burnTimer = Math.max(e.burnTimer, 2.2);
+      } else if (tile?.state === 'water') {
+        e.wetTimer = Math.max(e.wetTimer, 2.5);
+        e.burnTimer = 0;
+      }
+
+      // Burn damage over time
+      if (e.burnTimer > 0) {
+        e.burnTimer -= dt;
+        e.burnTickTimer -= dt;
+        if (Math.random() < dt * 9) {
+          this.particles.spawn({
+            x: e.x + (Math.random() - 0.5) * e.radius * 1.4,
+            y: e.y - 8 + (Math.random() - 0.5) * e.radius,
+            vx: (Math.random() - 0.5) * 18,
+            vy: -36 - Math.random() * 20,
+            size: 3.2,
+            maxLife: 0.34,
+            color: Math.random() < 0.5 ? '#fb923c' : '#fde047',
+            additive: true,
+          });
+        }
+        if (e.burnTickTimer <= 0) {
+          e.burnTickTimer = 0.72;
+          this.damageEnemy(e, e.kind === 'bear' ? 8 : 7, 0, 0, 0, null, '#fb923c');
+          if (e.koTimer > 0) continue;
+        }
+      }
+
+      // Frozen enemies are completely immobilized!
+      if (e.freezeTimer > 0) {
+        e.freezeTimer -= dt;
+        e.vx *= Math.exp(-10 * dt);
+        e.vy *= Math.exp(-10 * dt);
+        e.x += e.vx * dt;
+        e.y += e.vy * dt;
         continue;
       }
 
@@ -1201,34 +1598,48 @@ export class ArcaneGameEngine {
       e.facingX = toPlayer.x;
       e.facingY = toPlayer.y;
 
-      // Squash/stretch settle
       const sr = 1 - Math.exp(-11 * dt);
       e.squashX += (1 - e.squashX) * sr;
       e.squashY += (1 - e.squashY) * sr;
 
-      if (e.windupTimer > 0) {
-        // Clear visible telegraph squat before lunging toward the player
+      // Bear Fire Breath attack state machine
+      if (e.kind === 'bear' && e.breathWindupTimer > 0) {
+        e.breathWindupTimer -= dt;
+        e.vx *= Math.exp(-9 * dt);
+        e.vy *= Math.exp(-9 * dt);
+        if (e.breathWindupTimer <= 0) {
+          e.breathActiveTimer = 1.35;
+          this.sfx.playBearRoar();
+          this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.32);
+        }
+      } else if (e.kind === 'bear' && e.breathActiveTimer > 0) {
+        e.breathActiveTimer -= dt;
+        e.breathAngle += e.breathSweepDir * dt * 0.65;
+        e.vx *= Math.exp(-9 * dt);
+        e.vy *= Math.exp(-9 * dt);
+        this.emitBearFireBreath(e, dt);
+        if (e.breathActiveTimer <= 0) {
+          e.breathCooldown = 4.2;
+        }
+      } else if (e.windupTimer > 0) {
         e.windupTimer -= dt;
         e.vx *= Math.exp(-10 * dt);
         e.vy *= Math.exp(-10 * dt);
-        e.squashX = 1.2;
+        e.squashX = 1.18;
         e.squashY = 0.8;
         if (e.windupTimer <= 0) {
-          e.lungeTimer = e.kind === 'brute' ? 0.28 : 0.2;
+          e.lungeTimer = e.kind === 'bear' ? 0.32 : 0.24;
           e.lungeDirX = toPlayer.x;
           e.lungeDirY = toPlayer.y;
-          e.squashX = 0.84;
-          e.squashY = 1.22;
         }
       } else if (e.lungeTimer > 0) {
         e.lungeTimer -= dt;
         e.vx = e.lungeDirX * stats.lungeSpeed;
         e.vy = e.lungeDirY * stats.lungeSpeed;
         if (e.lungeTimer <= 0) {
-          e.attackCooldown = e.kind === 'brute' ? 1.2 : 0.85;
+          e.attackCooldown = e.kind === 'bear' ? 1.25 : 0.88;
         }
       } else {
-        // Steering chase around obstacles
         const steer = computeEnemySteering(
           e.x,
           e.y,
@@ -1238,40 +1649,36 @@ export class ArcaneGameEngine {
           e.avoidBias,
           this.obstacles,
         );
+        const speedMod = e.wetTimer > 0 ? 0.72 : tile?.state === 'ice' ? 1.14 : 1.0;
+        const blend = 1 - Math.exp(-6.5 * dt);
+        e.vx += (steer.x * e.speed * speedMod - e.vx) * blend;
+        e.vy += (steer.y * e.speed * speedMod - e.vy) * blend;
 
-        let desiredX = steer.x;
-        let desiredY = steer.y;
-
-        // Cinder Wisp curves slightly as it approaches for visual variety
-        if (e.kind === 'wisp' && distToPlayer > 70) {
-          e.orbitPhase += dt * 3.4;
-          const curve = Math.sin(e.orbitPhase) * 0.42;
-          const px = -steer.y;
-          const py = steer.x;
-          const blended = normalizeVec(steer.x + px * curve, steer.y + py * curve);
-          desiredX = blended.x;
-          desiredY = blended.y;
-        }
-
-        const chaseBlend = 1 - Math.exp(-6.5 * dt);
-        e.vx += (desiredX * e.speed - e.vx) * chaseBlend;
-        e.vy += (desiredY * e.speed - e.vy) * chaseBlend;
-
-        // Initiate visible lunge windup when close enough
-        if (distToPlayer < stats.attackRange && e.attackCooldown <= 0 && p.dashTimer <= 0) {
+        // Bear starts fire breath when at mid-range
+        if (
+          e.kind === 'bear' &&
+          distToPlayer > 110 &&
+          distToPlayer < 360 &&
+          e.breathCooldown <= 0
+        ) {
+          e.breathWindupTimer = 0.65;
+          e.breathAngle = Math.atan2(p.y - e.y, p.x - e.x) - 0.32;
+          e.breathSweepDir = 1;
+          this.sfx.playTelegraph();
+        } else if (distToPlayer < stats.attackRange && e.attackCooldown <= 0 && p.dashTimer <= 0) {
           e.windupTimer = e.windupDuration;
           this.sfx.playTelegraph();
         }
       }
 
-      // Soft separation between enemies so they don't collapse into a single blob
+      // Soft pack separation
       for (let j = i - 1; j >= 0; j--) {
         const other = this.enemies[j];
         if (other.koTimer > 0) continue;
         const dx = e.x - other.x;
         const dy = e.y - other.y;
         const d = Math.hypot(dx, dy);
-        const minSep = e.radius + other.radius + 4;
+        const minSep = e.radius + other.radius + 5;
         if (d > 0.001 && d < minSep) {
           const push = ((minSep - d) / minSep) * 140 * dt;
           const nx = dx / d;
@@ -1290,66 +1697,106 @@ export class ArcaneGameEngine {
       e.x = clamp(resolved.x, WALL_THICKNESS + e.radius, ARENA_WIDTH - WALL_THICKNESS - e.radius);
       e.y = clamp(resolved.y, WALL_THICKNESS + e.radius, ARENA_HEIGHT - WALL_THICKNESS - e.radius);
 
-      const spd = Math.hypot(e.vx, e.vy);
-      e.hopPhase += (spd * 0.065 + 1.8) * dt;
+      e.hopPhase += (Math.hypot(e.vx, e.vy) * 0.07 + 1.6) * dt;
 
-      // Player contact damage
       if (
         p.dashTimer <= 0 &&
-        circleIntersectsCircle(e.x, e.y, e.radius * 0.88, p.x, p.y, p.radius * 0.9)
+        circleIntersectsCircle(e.x, e.y, e.radius * 0.85, p.x, p.y, p.radius * 0.9)
       ) {
-        const dmgResult = applyDamageToPlayer(p.hp, e.damage, p.invulnTimer);
-        if (dmgResult.damaged) {
-          p.hp = dmgResult.hp;
-          p.invulnTimer = PLAYER_CONFIG.invulnOnHit;
-          p.hitFlash = 0.16;
-          this.damageTaken += e.damage;
-          this.screenFlashAlpha = 0.42;
-          this.hitstopTimer = 0.06;
-          this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.6);
+        this.damagePlayer(e.damage, e.x, e.y);
+      }
+    }
+  }
 
-          const knock = normalizeVec(p.x - e.x, p.y - e.y);
-          p.vx += knock.x * 340;
-          p.vy += knock.y * 340;
-          e.vx -= knock.x * 160;
-          e.vy -= knock.y * 160;
+  private emitBearFireBreath(bear: Enemy, dt: number): void {
+    const mx = bear.x + Math.cos(bear.breathAngle) * (bear.radius + 8);
+    const my = bear.y - 6 + Math.sin(bear.breathAngle) * (bear.radius + 8);
+    const coneRange = 225;
+    const coneHalf = 0.28;
 
-          this.particles.burst(p.x, p.y, 16, {
-            colors: ['#ef4444', '#fca5a5', '#fee2e2'],
-            speedMin: 70,
-            speedMax: 240,
-            sizeMin: 2.8,
-            sizeMax: 6,
-            lifeMin: 0.2,
-            lifeMax: 0.45,
+    // Dramatic billowing flame stream particles
+    for (let k = 0; k < 3; k++) {
+      const a = bear.breathAngle + (Math.random() - 0.5) * coneHalf * 1.6;
+      const spd = 250 + Math.random() * 140;
+      this.particles.spawn({
+        x: mx,
+        y: my,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd,
+        size: 7 + Math.random() * 7,
+        endSize: 18,
+        maxLife: 0.42 + Math.random() * 0.2,
+        color: Math.random() < 0.5 ? '#fb923c' : Math.random() < 0.65 ? '#ef4444' : '#fde047',
+        drag: 1.8,
+        additive: true,
+      });
+    }
+
+    // Ignite wheat & evaporate ponds inside the flame cone!
+    if (Math.random() < dt * 16) {
+      const sampleDist = 75 + Math.random() * 145;
+      const fx = bear.x + Math.cos(bear.breathAngle) * sampleDist;
+      const fy = bear.y + Math.sin(bear.breathAngle) * sampleDist;
+      this.applyElementInRadius(fx, fy, 42, 'fire_breath');
+    }
+
+    // Check player hit inside cone
+    const p = this.player;
+    const dp = distance(bear.x, bear.y, p.x, p.y);
+    if (p.dashTimer <= 0 && dp <= coneRange) {
+      const angToPlayer = Math.atan2(p.y - bear.y, p.x - bear.x);
+      let diff = angToPlayer - bear.breathAngle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      if (Math.abs(diff) <= coneHalf) {
+        p.burnTimer = Math.max(p.burnTimer, 2.2);
+        this.damagePlayer(1, bear.x, bear.y);
+      }
+    }
+  }
+
+  private updateObstacles(dt: number): void {
+    for (let i = this.obstacles.length - 1; i >= 0; i--) {
+      const obs = this.obstacles[i];
+      obs.hitFlash = Math.max(0, obs.hitFlash - dt);
+      if (obs.burningTimer > 0) {
+        obs.burningTimer -= dt;
+        if (Math.random() < dt * 8) {
+          this.particles.spawn({
+            x: obs.x + Math.random() * obs.w,
+            y: obs.y + Math.random() * obs.h - obs.height * 0.4,
+            vx: (Math.random() - 0.5) * 18,
+            vy: -32,
+            size: 3.4,
+            maxLife: 0.35,
+            color: '#fb923c',
             additive: true,
           });
-
-          this.sfx.playPlayerHit();
-          this.emitHud(true);
-
-          if (dmgResult.isDead) {
-            this.sfx.playDefeat();
-            this.defeatDelayTimer = 0.55;
-            this.clearHeldInputs();
+        }
+        if (obs.kind === 'haybale') {
+          obs.hp -= dt * 7;
+          if (obs.hp <= 0) {
+            this.particles.burst(obs.x + obs.w / 2, obs.y + obs.h / 2, 14, {
+              colors: ['#fb923c', '#ca8a04', '#3f3f46'],
+              speedMin: 50,
+              speedMax: 160,
+              sizeMin: 4,
+              sizeMax: 8,
+              lifeMin: 0.3,
+              lifeMax: 0.6,
+              shape: 'shard',
+            });
+            this.obstacles.splice(i, 1);
           }
         }
       }
     }
   }
 
-  private updateObstacles(dt: number): void {
-    for (let i = 0; i < this.obstacles.length; i++) {
-      this.obstacles[i].hitFlash = Math.max(0, this.obstacles[i].hitFlash - dt);
-    }
-  }
-
   private updateDashGhosts(dt: number): void {
     for (let i = this.dashGhosts.length - 1; i >= 0; i--) {
       this.dashGhosts[i].life -= dt;
-      if (this.dashGhosts[i].life <= 0) {
-        this.dashGhosts.splice(i, 1);
-      }
+      if (this.dashGhosts[i].life <= 0) this.dashGhosts.splice(i, 1);
     }
   }
 
@@ -1359,9 +1806,7 @@ export class ArcaneGameEngine {
       f.life -= dt;
       f.y += f.vy * dt;
       f.vy *= Math.exp(-3.5 * dt);
-      if (f.life <= 0) {
-        this.floatingTexts.splice(i, 1);
-      }
+      if (f.life <= 0) this.floatingTexts.splice(i, 1);
     }
   }
 
@@ -1371,6 +1816,7 @@ export class ArcaneGameEngine {
 
     const livingEnemies = this.enemies.filter((e) => e.koTimer <= 0).length;
     const enemiesRemaining = livingEnemies + this.telegraphs.length + this.waveQueue.length;
+    const boss = this.enemies.find((e) => e.kind === 'bear' && e.koTimer <= 0);
 
     this.onHudChange({
       phase: this.phase,
@@ -1389,151 +1835,18 @@ export class ArcaneGameEngine {
       elapsedSeconds: this.elapsedSeconds,
       damageTaken: this.damageTaken,
       waveBanner: this.waveBanner,
-      spellName: SPELL_CONFIG.name,
+      pickupToast: this.pickupToast,
+      wandSlots: [...this.wandSlots],
+      activeWandIndex: this.activeWandIndex,
+      inventory: [...this.inventory],
+      playerBurning: this.player.burnTimer > 0,
+      playerWet: this.player.wetTimer > 0,
+      bossHp: boss ? Math.max(0, boss.hp) : 0,
+      bossMaxHp: boss ? boss.maxHp : 0,
+      bossName: boss ? 'Ember Bear' : null,
+      bossFrozen: boss ? boss.freezeTimer > 0 : false,
+      bossBurning: boss ? boss.burnTimer > 0 : false,
     });
-  }
-
-  // ---------------------------------------------------------------------------
-  // Offscreen Baked Dungeon Courtyard Stone Floor
-  // ---------------------------------------------------------------------------
-
-  private bakeFloorTexture(): void {
-    const fctx = this.floorCanvas.getContext('2d');
-    if (!fctx) return;
-
-    fctx.fillStyle = '#1b1e29';
-    fctx.fillRect(0, 0, ARENA_WIDTH, ARENA_HEIGHT);
-
-    const tile = 64;
-    const palette = ['#252938', '#222634', '#282d3e', '#202431', '#2a2f40'];
-
-    // Deterministic pseudo-random helper so courtyard looks hand-crafted every boot
-    let seed = 1337;
-    const rand = () => {
-      seed = (seed * 16807) % 2147483647;
-      return (seed - 1) / 2147483646;
-    };
-
-    for (let y = WALL_THICKNESS - 8; y < ARENA_HEIGHT - WALL_THICKNESS + 8; y += tile) {
-      for (let x = WALL_THICKNESS - 8; x < ARENA_WIDTH - WALL_THICKNESS + 8; x += tile) {
-        const col = palette[Math.floor(rand() * palette.length)];
-        fctx.fillStyle = col;
-        fctx.fillRect(x + 2, y + 2, tile - 4, tile - 4);
-
-        // Top-left stone bevel highlight
-        fctx.fillStyle = 'rgba(255,255,255,0.035)';
-        fctx.fillRect(x + 2, y + 2, tile - 4, 3);
-        fctx.fillRect(x + 2, y + 2, 3, tile - 4);
-
-        // Bottom-right recess
-        fctx.fillStyle = 'rgba(10,12,20,0.28)';
-        fctx.fillRect(x + 2, y + tile - 5, tile - 4, 3);
-
-        // Occasional hairline stone crack
-        if (rand() < 0.28) {
-          fctx.strokeStyle = 'rgba(14,16,24,0.55)';
-          fctx.lineWidth = 1.4;
-          fctx.beginPath();
-          const sx = x + 12 + rand() * 34;
-          const sy = y + 12 + rand() * 24;
-          fctx.moveTo(sx, sy);
-          fctx.lineTo(sx + (rand() - 0.5) * 20, sy + 8 + rand() * 14);
-          fctx.lineTo(sx + (rand() - 0.5) * 24, sy + 18 + rand() * 16);
-          fctx.stroke();
-        }
-
-        // Subtle moss tuft near outer edges
-        const nearEdge =
-          x < 220 || x > ARENA_WIDTH - 280 || y < 200 || y > ARENA_HEIGHT - 240;
-        if (nearEdge && rand() < 0.18) {
-          fctx.fillStyle = 'rgba(63, 112, 82, 0.34)';
-          fctx.beginPath();
-          fctx.arc(x + 12 + rand() * 36, y + 12 + rand() * 36, 4 + rand() * 6, 0, Math.PI * 2);
-          fctx.fill();
-        }
-      }
-    }
-
-    // Central carved Arcane Sanctum ritual circle
-    const cx = ARENA_WIDTH / 2;
-    const cy = ARENA_HEIGHT / 2;
-    fctx.save();
-    fctx.translate(cx, cy);
-
-    fctx.fillStyle = 'rgba(20, 23, 35, 0.48)';
-    fctx.beginPath();
-    fctx.arc(0, 0, 148, 0, Math.PI * 2);
-    fctx.fill();
-
-    // Outer brass/gold engraved rings
-    fctx.strokeStyle = 'rgba(217, 179, 98, 0.38)';
-    fctx.lineWidth = 3;
-    fctx.beginPath();
-    fctx.arc(0, 0, 142, 0, Math.PI * 2);
-    fctx.stroke();
-
-    fctx.strokeStyle = 'rgba(72, 229, 255, 0.22)';
-    fctx.lineWidth = 2;
-    fctx.beginPath();
-    fctx.arc(0, 0, 118, 0, Math.PI * 2);
-    fctx.stroke();
-
-    // Subtle 8-point arcane compass star
-    fctx.strokeStyle = 'rgba(217, 179, 98, 0.22)';
-    fctx.lineWidth = 2;
-    for (let i = 0; i < 8; i++) {
-      const a = (i * Math.PI) / 4;
-      fctx.beginPath();
-      fctx.moveTo(Math.cos(a) * 44, Math.sin(a) * 44);
-      fctx.lineTo(Math.cos(a) * 140, Math.sin(a) * 140);
-      fctx.stroke();
-
-      // Tiny carved rune tick marks between rings
-      const ra = a + Math.PI / 8;
-      fctx.beginPath();
-      fctx.arc(Math.cos(ra) * 130, Math.sin(ra) * 130, 5, 0, Math.PI * 2);
-      fctx.stroke();
-    }
-
-    // Inner sanctum diamond
-    fctx.beginPath();
-    fctx.arc(0, 0, 44, 0, Math.PI * 2);
-    fctx.stroke();
-
-    fctx.restore();
-
-    // Subtle perimeter shadow darkening beneath courtyard walls
-    const edgeGradTop = fctx.createLinearGradient(0, WALL_THICKNESS, 0, WALL_THICKNESS + 52);
-    edgeGradTop.addColorStop(0, 'rgba(9,10,16,0.58)');
-    edgeGradTop.addColorStop(1, 'rgba(9,10,16,0)');
-    fctx.fillStyle = edgeGradTop;
-    fctx.fillRect(WALL_THICKNESS, WALL_THICKNESS, ARENA_WIDTH - WALL_THICKNESS * 2, 52);
-
-    const edgeGradLeft = fctx.createLinearGradient(WALL_THICKNESS, 0, WALL_THICKNESS + 44, 0);
-    edgeGradLeft.addColorStop(0, 'rgba(9,10,16,0.46)');
-    edgeGradLeft.addColorStop(1, 'rgba(9,10,16,0)');
-    fctx.fillStyle = edgeGradLeft;
-    fctx.fillRect(WALL_THICKNESS, WALL_THICKNESS, 44, ARENA_HEIGHT - WALL_THICKNESS * 2);
-
-    const edgeGradRight = fctx.createLinearGradient(ARENA_WIDTH - WALL_THICKNESS, 0, ARENA_WIDTH - WALL_THICKNESS - 44, 0);
-    edgeGradRight.addColorStop(0, 'rgba(9,10,16,0.46)');
-    edgeGradRight.addColorStop(1, 'rgba(9,10,16,0)');
-    fctx.fillStyle = edgeGradRight;
-    fctx.fillRect(ARENA_WIDTH - WALL_THICKNESS - 44, WALL_THICKNESS, 44, ARENA_HEIGHT - WALL_THICKNESS * 2);
-
-    // Pre-baked subtle arena vignette so per-frame render avoids large radial gradient fills
-    const vig = fctx.createRadialGradient(
-      ARENA_WIDTH / 2,
-      ARENA_HEIGHT / 2,
-      ARENA_WIDTH * 0.34,
-      ARENA_WIDTH / 2,
-      ARENA_HEIGHT / 2,
-      ARENA_WIDTH * 0.64,
-    );
-    vig.addColorStop(0, 'rgba(0,0,0,0)');
-    vig.addColorStop(1, 'rgba(10, 12, 20, 0.36)');
-    fctx.fillStyle = vig;
-    fctx.fillRect(0, 0, ARENA_WIDTH, ARENA_HEIGHT);
   }
 
   private createGlowSprite(size: number, innerRgb: string, outerRgb: string): HTMLCanvasElement {
@@ -1545,7 +1858,7 @@ export class ArcaneGameEngine {
       const half = size / 2;
       const grad = gctx.createRadialGradient(half, half, 2, half, half, half);
       grad.addColorStop(0, `rgba(${innerRgb}, 0.85)`);
-      grad.addColorStop(0.45, `rgba(${outerRgb}, 0.32)`);
+      grad.addColorStop(0.45, `rgba(${outerRgb}, 0.34)`);
       grad.addColorStop(1, `rgba(${outerRgb}, 0)`);
       gctx.fillStyle = grad;
       gctx.fillRect(0, 0, size, size);
@@ -1554,16 +1867,14 @@ export class ArcaneGameEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Frame Render
+  // Render Pipeline
   // ---------------------------------------------------------------------------
 
   private render(): void {
-    // Skip redundant canvas draws while the opaque Title Screen backdrop covers the viewport
     if (this.phase === 'title') {
       return;
     }
 
-    // Freeze redraws on static overlay states once rendered so paused/modal frames cost 0% CPU
     if (this.phase !== 'playing') {
       if (!this.needsStaticRedraw) {
         return;
@@ -1574,8 +1885,8 @@ export class ArcaneGameEngine {
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
-    // Outer dark sanctum void
-    ctx.fillStyle = '#12141d';
+    // Warm deep twilight meadow outer border
+    ctx.fillStyle = '#22281c';
     ctx.fillRect(0, 0, this.viewWidth, this.viewHeight);
 
     ctx.save();
@@ -1585,29 +1896,22 @@ export class ArcaneGameEngine {
     );
     ctx.scale(this.viewScale, this.viewScale);
 
-    // 1. Baked courtyard stone floor + vignette
-    ctx.drawImage(this.floorCanvas, 0, 0);
+    // 1. Dynamic wheat field, lakes, ice, evaporated dry beds & burning ground
+    this.drawFieldGrid(ctx);
 
-    // 2. Subtle pulsing central ritual rune glow (fast alpha blit)
-    const runePulse = 0.16 + Math.sin(this.worldTime * 2.1) * 0.05;
-    ctx.save();
-    ctx.globalAlpha = runePulse;
-    ctx.drawImage(this.arcaneGlowCanvas, ARENA_WIDTH / 2 - 150, ARENA_HEIGHT / 2 - 150, 300, 300);
-    ctx.restore();
+    // 2. Bear fire breath ground telegraph cone
+    this.drawBearBreathTelegraphs(ctx);
 
-    // 3. Warm torchlight floor pools around braziers
-    this.drawBrazierLightPools(ctx);
-
-    // 4. Spawn telegraph runes on the floor
+    // 3. Enemy spawn runes
     this.drawSpawnTelegraphs(ctx);
 
-    // 5. Dash afterimages
+    // 4. Dash ghosts
     this.drawDashGhosts(ctx);
 
-    // 6. Enemy attack ground telegraph rings
+    // 5. Enemy bite telegraph rings
     this.drawEnemyTelegraphRings(ctx);
 
-    // 7. Y-sorted 2.5D drawables: obstacles, braziers, player, enemies
+    // 6. Y-sorted entities: obstacles, spell pickups, wolves, bear, wizard
     const drawList: Array<{ sortY: number; draw: () => void }> = [];
 
     for (let i = 0; i < this.obstacles.length; i++) {
@@ -1618,12 +1922,14 @@ export class ArcaneGameEngine {
       });
     }
 
-    for (let i = 0; i < this.braziers.length; i++) {
-      const b = this.braziers[i];
-      drawList.push({
-        sortY: b.y + 10,
-        draw: () => this.drawBrazier(ctx, b),
-      });
+    for (let i = 0; i < this.pickups.length; i++) {
+      const pk = this.pickups[i];
+      if (!pk.collected) {
+        drawList.push({
+          sortY: pk.y + 8,
+          draw: () => this.drawPickup(ctx, pk),
+        });
+      }
     }
 
     for (let i = 0; i < this.enemies.length; i++) {
@@ -1644,325 +1950,475 @@ export class ArcaneGameEngine {
       drawList[i].draw();
     }
 
-    // 8. Luminous Arcane Bolt projectiles
+    // 7. Elemental spell projectiles
     this.drawProjectiles(ctx);
 
-    // 9. Pooled particles (standard + additive)
+    // 8. Pooled particle effects
     this.particles.render(ctx);
 
-    // 10. Ambient dust motes
+    // 9. Warm sunlit drifting pollen motes
     this.drawAmbientMotes(ctx);
 
-    // 11. Floating damage & score numbers
+    // 10. Floating damage & reaction labels
     this.drawFloatingTexts(ctx);
 
-    // 12. Custom Arcane Reticle inside world space during play
+    // 11. Reticle
     if (this.phase === 'playing' && this.pointerActive) {
       this.drawReticle(ctx, this.mouseWorldX, this.mouseWorldY);
     }
 
     ctx.restore();
 
-    // Critical damage peripheral flash
     if (this.screenFlashAlpha > 0.01) {
       ctx.fillStyle = `rgba(239, 68, 68, ${this.screenFlashAlpha * 0.45})`;
       ctx.fillRect(0, 0, this.viewWidth, this.viewHeight);
     }
   }
 
-  private drawBrazierLightPools(ctx: CanvasRenderingContext2D): void {
-    ctx.save();
-    for (let i = 0; i < this.braziers.length; i++) {
-      const b = this.braziers[i];
-      const flicker = 1 + Math.sin(this.worldTime * 8.5 + b.phase) * 0.05 + Math.sin(this.worldTime * 15 + b.phase * 2) * 0.025;
-      const r = b.radius * flicker;
-      ctx.globalAlpha = 0.34 + Math.sin(this.worldTime * 9 + b.phase) * 0.06;
-      ctx.drawImage(this.warmGlowCanvas, b.x - r, b.y - r, r * 2, r * 2);
+  private drawFieldGrid(ctx: CanvasRenderingContext2D): void {
+    // Seamless sunlit golden meadow ground (zero harsh checkerboard grid!)
+    ctx.fillStyle = '#735e30';
+    ctx.fillRect(
+      FIELD_ORIGIN_X,
+      FIELD_ORIGIN_Y,
+      ARENA_WIDTH - WALL_THICKNESS * 2,
+      ARENA_HEIGHT - WALL_THICKNESS * 2,
+    );
+
+    const t = this.worldTime;
+    const isPondMember = (c: number, r: number): boolean => {
+      if (r < 0 || r >= GRID_ROWS || c < 0 || c >= GRID_COLS) return false;
+      const st = this.grid[r][c].state;
+      return st === 'water' || st === 'ice' || st === 'dry_bed';
+    };
+    const seededFrac = (n: number): number => {
+      const s = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
+      return s - Math.floor(s);
+    };
+
+    // Pass 1: Soft organic terrain bases (clearing, lakes, ice, dry basins, scorch)
+    for (let r = 0; r < GRID_ROWS; r++) {
+      for (let c = 0; c < GRID_COLS; c++) {
+        const tile = this.grid[r][c];
+        const x = FIELD_ORIGIN_X + c * TILE_SIZE;
+        const y = FIELD_ORIGIN_Y + r * TILE_H;
+        const w = TILE_SIZE;
+        const h = TILE_H;
+
+        if (tile.state === 'wheat') {
+          // Subtle sunlit patch variation so the field reads lush, not flat
+          const shade = seededFrac(r * 37 + c * 17 + tile.seed);
+          if (shade > 0.55) {
+            ctx.fillStyle = 'rgba(202, 168, 72, 0.14)';
+            ctx.beginPath();
+            ctx.ellipse(x + w * 0.5, y + h * 0.5, w * 0.62, h * 0.6, 0, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (shade < 0.28) {
+            ctx.fillStyle = 'rgba(72, 58, 24, 0.12)';
+            ctx.beginPath();
+            ctx.ellipse(x + w * 0.5, y + h * 0.5, w * 0.58, h * 0.55, 0, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (tile.state === 'dirt') {
+          ctx.fillStyle = '#8b714e';
+          ctx.beginPath();
+          ctx.roundRect(x - 4, y - 4, w + 8, h + 8, 18);
+          ctx.fill();
+          if (tile.seed % 2 === 0) {
+            ctx.fillStyle = 'rgba(222, 200, 162, 0.30)';
+            ctx.beginPath();
+            ctx.arc(x + seededFrac(r * 13 + c * 29) * 40 + 12, y + seededFrac(r * 23 + c * 11) * 40 + 12, 2.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (tile.state === 'water' || tile.state === 'ice' || tile.state === 'dry_bed') {
+          const nTop = isPondMember(c, r - 1);
+          const nBot = isPondMember(c, r + 1);
+          const nLeft = isPondMember(c - 1, r);
+          const nRight = isPondMember(c + 1, r);
+          const radii = [
+            !nTop && !nLeft ? 20 : 0,
+            !nTop && !nRight ? 20 : 0,
+            !nBot && !nRight ? 20 : 0,
+            !nBot && !nLeft ? 20 : 0,
+          ];
+
+          // Sandy bank lip drawn only along outer shoreline edges
+          ctx.fillStyle = '#9c8256';
+          ctx.beginPath();
+          ctx.roundRect(x - (nLeft ? 1 : 4), y - (nTop ? 1 : 4), w + (nLeft ? 1 : 4) + (nRight ? 1 : 4), h + (nTop ? 1 : 4) + (nBot ? 1 : 4), radii);
+          ctx.fill();
+
+          if (tile.state === 'water') {
+            ctx.fillStyle = '#297cb3';
+            ctx.beginPath();
+            ctx.roundRect(x - (nLeft ? 2 : 0), y - (nTop ? 2 : 0), w + (nLeft ? 2 : 0) + (nRight ? 2 : 0), h + (nTop ? 2 : 0) + (nBot ? 2 : 0), radii);
+            ctx.fill();
+
+            // Gentle sunlit water ripple
+            const waveX = x + 10 + ((tile.seed + t * 18) % 28);
+            const waveY = y + 22 + Math.sin(t * 2.2 + tile.seed) * 3;
+            ctx.strokeStyle = 'rgba(186, 230, 253, 0.58)';
+            ctx.lineWidth = 2;
+            ctx.lineCap = 'round';
+            ctx.beginPath();
+            ctx.moveTo(waveX, waveY);
+            ctx.lineTo(waveX + 18, waveY);
+            ctx.stroke();
+          } else if (tile.state === 'ice') {
+            ctx.fillStyle = '#7dd3fc';
+            ctx.beginPath();
+            ctx.roundRect(x - (nLeft ? 2 : 0), y - (nTop ? 2 : 0), w + (nLeft ? 2 : 0) + (nRight ? 2 : 0), h + (nTop ? 2 : 0) + (nBot ? 2 : 0), radii);
+            ctx.fill();
+
+            ctx.fillStyle = 'rgba(224, 242, 254, 0.52)';
+            ctx.beginPath();
+            ctx.roundRect(x + 4, y + 4, w - 8, h - 8, 8);
+            ctx.fill();
+
+            // Crisp ice fracture highlights
+            const jx = seededFrac(r * 19 + c * 31) * 10 - 5;
+            const jy = seededFrac(r * 41 + c * 7) * 10 - 5;
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+            ctx.lineWidth = 1.9;
+            ctx.beginPath();
+            ctx.moveTo(x + 12 + jx, y + 14);
+            ctx.lineTo(x + 32 + jx, y + 30 + jy);
+            ctx.lineTo(x + 50, y + 18 + jy);
+            ctx.moveTo(x + 32 + jx, y + 30 + jy);
+            ctx.lineTo(x + 24, y + 52);
+            ctx.stroke();
+          } else {
+            // Flat cracked earthen ground revealed beneath evaporated lake!
+            ctx.fillStyle = '#9a805d';
+            ctx.beginPath();
+            ctx.roundRect(x - (nLeft ? 2 : 0), y - (nTop ? 2 : 0), w + (nLeft ? 2 : 0) + (nRight ? 2 : 0), h + (nTop ? 2 : 0) + (nBot ? 2 : 0), radii);
+            ctx.fill();
+
+            const ox = (seededFrac(r * 23 + c * 13) - 0.5) * 12;
+            const oy = (seededFrac(r * 11 + c * 43) - 0.5) * 12;
+            ctx.strokeStyle = 'rgba(62, 46, 29, 0.44)';
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(x + 14 + ox, y + 18);
+            ctx.lineTo(x + 31 + ox * 0.5, y + 30 + oy * 0.5);
+            ctx.lineTo(x + 48, y + 20 + oy);
+            ctx.moveTo(x + 31 + ox * 0.5, y + 30 + oy * 0.5);
+            ctx.lineTo(x + 37 - ox * 0.4, y + 49);
+            ctx.stroke();
+          }
+        } else if (tile.state === 'charred' || tile.state === 'burning') {
+          ctx.fillStyle = tile.state === 'burning' ? 'rgba(54, 34, 22, 0.88)' : 'rgba(46, 40, 34, 0.82)';
+          ctx.beginPath();
+          ctx.ellipse(x + w / 2, y + h / 2, w * 0.58, h * 0.56, 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (tile.state === 'charred' && tile.seed % 3 === 0) {
+            ctx.fillStyle = 'rgba(234, 88, 12, 0.48)';
+            ctx.beginPath();
+            ctx.arc(x + 26, y + 36, 2.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
     }
-    ctx.restore();
+
+    // Pass 2: Natural organic golden wheat clusters, burning flames & soft tile flashes
+    for (let r = 0; r < GRID_ROWS; r++) {
+      for (let c = 0; c < GRID_COLS; c++) {
+        const tile = this.grid[r][c];
+        const x = FIELD_ORIGIN_X + c * TILE_SIZE;
+        const y = FIELD_ORIGIN_Y + r * TILE_H;
+
+        if (tile.state === 'wheat') {
+          const wind = Math.sin(t * 2.0 + c * 0.5 + r * 0.35) * 4.2;
+          ctx.lineCap = 'round';
+          for (let s = 0; s < 6; s++) {
+            const hKey = r * 197 + c * 53 + s * 17 + tile.seed * 7;
+            const sx = x + 10 + seededFrac(hKey) * (TILE_SIZE - 20);
+            const sy = y + 20 + seededFrac(hKey + 3) * (TILE_H - 22);
+            const stalkH = 15 + seededFrac(hKey + 9) * 9;
+            const tilt = (seededFrac(hKey + 13) - 0.5) * 6;
+            const tipX = sx + wind + tilt;
+
+            // Back leafy blade
+            ctx.strokeStyle = '#927428';
+            ctx.lineWidth = 2.2;
+            ctx.beginPath();
+            ctx.moveTo(sx, sy);
+            ctx.quadraticCurveTo(sx + wind * 0.35 + (s % 2 === 0 ? 4 : -4), sy - 6, sx + wind * 0.55 + (s % 2 === 0 ? 7 : -7), sy - 10);
+            ctx.stroke();
+
+            // Main golden wheat stem
+            ctx.strokeStyle = '#7c3f12';
+            ctx.lineWidth = 3.4;
+            ctx.beginPath();
+            ctx.moveTo(sx, sy);
+            ctx.quadraticCurveTo(sx + wind * 0.5 + tilt * 0.4, sy - stalkH * 0.55, tipX, sy - stalkH);
+            ctx.stroke();
+
+            ctx.strokeStyle = s % 2 === 0 ? '#facc15' : '#eab308';
+            ctx.lineWidth = 2.1;
+            ctx.beginPath();
+            ctx.moveTo(sx, sy);
+            ctx.quadraticCurveTo(sx + wind * 0.5 + tilt * 0.4, sy - stalkH * 0.55, tipX, sy - stalkH);
+            ctx.stroke();
+
+            // Plump golden wheat ear
+            ctx.fillStyle = s % 3 === 0 ? '#fef9c3' : '#fef08a';
+            ctx.beginPath();
+            ctx.ellipse(tipX, sy - stalkH, 2.7, 5.1, tilt * 0.04 + 0.12, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else if (tile.state === 'burning') {
+          const sway = Math.sin(t * 10 + tile.seed) * 4;
+          const drawFlame = (fx: number, fy: number, fh: number) => {
+            ctx.fillStyle = '#ea580c';
+            ctx.beginPath();
+            ctx.moveTo(fx - 10, fy);
+            ctx.quadraticCurveTo(fx - 9, fy - fh * 0.6, fx + sway * 0.5, fy - fh);
+            ctx.quadraticCurveTo(fx + 9, fy - fh * 0.6, fx + 10, fy);
+            ctx.closePath();
+            ctx.fill();
+
+            ctx.fillStyle = '#fde047';
+            ctx.beginPath();
+            ctx.moveTo(fx - 5, fy - 1);
+            ctx.quadraticCurveTo(fx - 4, fy - fh * 0.45, fx + sway * 0.3, fy - fh * 0.62);
+            ctx.quadraticCurveTo(fx + 4, fy - fh * 0.45, fx + 5, fy - 1);
+            ctx.closePath();
+            ctx.fill();
+          };
+          drawFlame(x + 20, y + 30, 22 + Math.sin(t * 13 + tile.seed) * 4);
+          drawFlame(x + 44, y + 48, 25 + Math.cos(t * 11 + tile.seed) * 4);
+          drawFlame(x + 30, y + 58, 18 + Math.sin(t * 15 + tile.seed) * 3);
+        }
+
+        if (tile.flashTimer > 0) {
+          ctx.fillStyle = `rgba(255, 255, 255, ${tile.flashTimer * 0.55})`;
+          ctx.beginPath();
+          ctx.roundRect(x + 2, y + 2, TILE_SIZE - 4, TILE_H - 4, 12);
+          ctx.fill();
+        }
+      }
+    }
   }
 
   private drawObstacle(ctx: CanvasRenderingContext2D, obs: Obstacle): void {
-    const h = obs.height;
     const x = obs.x;
     const y = obs.y;
     const w = obs.w;
     const d = obs.h;
+    const h = obs.height;
 
-    // Ground contact shadow
-    ctx.fillStyle = 'rgba(8, 9, 16, 0.46)';
+    ctx.fillStyle = 'rgba(22, 19, 17, 0.35)';
     ctx.fillRect(x + 4, y + 6, w + 2, d + 4);
 
-    if (obs.kind === 'crate') {
-      const flash = obs.hitFlash > 0;
-      // Front oak face
-      ctx.fillStyle = flash ? '#fef3c7' : '#6b4226';
-      ctx.fillRect(x, y + d - h, w, h);
+    if (obs.kind === 'fence') {
+      const capY = y === 0 ? 0 : y - h;
+      const capH = y === 0 ? d - h : d;
+      const faceY = capY + capH;
 
-      // Top oak lid
-      ctx.fillStyle = flash ? '#fffbeb' : '#966136';
-      ctx.fillRect(x, y - h, w, d);
+      // Dark soil embankment under fence
+      ctx.fillStyle = '#3f3425';
+      ctx.fillRect(x, faceY, w, h);
 
-      // Plank slats & cross brace
-      if (!flash) {
-        ctx.strokeStyle = '#53321c';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(x + 6, y - h + 6);
-        ctx.lineTo(x + w - 6, y - h + d - 6);
-        ctx.moveTo(x + w - 6, y - h + 6);
-        ctx.lineTo(x + 6, y - h + d - 6);
-        ctx.stroke();
+      // Timber plank body
+      ctx.fillStyle = '#785032';
+      ctx.fillRect(x, capY, w, capH);
 
-        // Highlight bevel
-        ctx.fillStyle = 'rgba(255, 224, 178, 0.22)';
-        ctx.fillRect(x + 2, y - h + 2, w - 4, 4);
+      // Horizontal/vertical wooden rail slat highlight
+      ctx.fillStyle = '#9a6842';
+      if (w >= capH) {
+        ctx.fillRect(x, capY + 8, w, 12);
+        ctx.fillRect(x, capY + capH - 18, w, 10);
+        // Fence posts
+        for (let px = x + 16; px < x + w; px += 96) {
+          ctx.fillStyle = '#5f3d23';
+          ctx.fillRect(px, capY - 2, 18, capH + 10);
+          ctx.strokeStyle = INK_COLOR;
+          ctx.lineWidth = 2.4;
+          ctx.strokeRect(px, capY - 2, 18, capH + 10);
+        }
+      } else {
+        ctx.fillRect(x + 8, capY, 12, capH);
+        ctx.fillRect(x + w - 18, capY, 10, capH);
+        for (let py = capY + 24; py < capY + capH; py += 96) {
+          ctx.fillStyle = '#5f3d23';
+          ctx.fillRect(x - 2, py, w + 4, 18);
+          ctx.strokeStyle = INK_COLOR;
+          ctx.lineWidth = 2.4;
+          ctx.strokeRect(x - 2, py, w + 4, 18);
+        }
       }
 
-      // Iron corner rivets
-      ctx.fillStyle = '#475569';
-      ctx.fillRect(x + 3, y - h + 3, 5, 5);
-      ctx.fillRect(x + w - 8, y - h + 3, 5, 5);
-      ctx.fillRect(x + 3, y - h + d - 8, 5, 5);
-      ctx.fillRect(x + w - 8, y - h + d - 8, 5, 5);
-
-      // Ink outlines
       ctx.strokeStyle = INK_COLOR;
       ctx.lineWidth = 2.6;
-      ctx.strokeRect(x, y - h, w, d);
-      ctx.strokeRect(x, y + d - h, w, h);
+      ctx.strokeRect(x, capY, w, capH);
       return;
     }
 
-    if (obs.kind === 'pillar') {
-      // Base pedestal
-      ctx.fillStyle = '#2d3245';
-      ctx.fillRect(x - 3, y + d - 12, w + 6, 15);
-      ctx.strokeStyle = INK_COLOR;
-      ctx.lineWidth = 2.6;
-      ctx.strokeRect(x - 3, y + d - 12, w + 6, 15);
-
-      // Front carved column shaft
-      ctx.fillStyle = '#2f3447';
-      ctx.fillRect(x, y + d - h, w, h);
-
-      // Subtle vertical stone shading
-      ctx.fillStyle = 'rgba(10,12,20,0.28)';
-      ctx.fillRect(x + w * 0.62, y + d - h, w * 0.38, h);
-
-      // Glowing carved rune glyph on south pillar face
-      const runeColor = obs.runeColor ?? '#48e5ff';
-      const glowPulse = 0.65 + Math.sin(this.worldTime * 3 + x * 0.02) * 0.25;
-      ctx.save();
-      ctx.strokeStyle = runeColor;
-      ctx.globalAlpha = glowPulse;
-      ctx.lineWidth = 2.6;
-      const rx = x + w / 2;
-      const ry = y + d - h / 2 + 2;
-      ctx.beginPath();
-      ctx.moveTo(rx, ry - 12);
-      ctx.lineTo(rx - 8, ry);
-      ctx.lineTo(rx, ry + 12);
-      ctx.lineTo(rx + 8, ry);
-      ctx.closePath();
-      ctx.moveTo(rx, ry - 6);
-      ctx.lineTo(rx, ry + 6);
-      ctx.stroke();
-      ctx.restore();
-
-      // Pillar top cap
-      ctx.fillStyle = '#474e69';
-      ctx.fillRect(x - 2, y - h - 2, w + 4, d + 4);
-      ctx.fillStyle = '#5a6382';
-      ctx.fillRect(x + 5, y - h + 5, w - 10, d - 10);
-
-      // Moss patch on cap corner
-      ctx.fillStyle = 'rgba(72, 133, 94, 0.55)';
-      ctx.beginPath();
-      ctx.arc(x + 12, y - h + 12, 8, 0, Math.PI * 2);
-      ctx.arc(x + 20, y - h + 9, 5, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Crisp bevel highlight
-      ctx.fillStyle = 'rgba(255,255,255,0.12)';
-      ctx.fillRect(x, y - h, w, 4);
-
-      // Heavy hand-inked outlines
+    if (obs.kind === 'boulder') {
+      ctx.fillStyle = '#57534e';
       ctx.strokeStyle = INK_COLOR;
       ctx.lineWidth = 2.8;
-      ctx.strokeRect(x, y + d - h, w, h);
-      ctx.strokeRect(x - 2, y - h - 2, w + 4, d + 4);
+      ctx.beginPath();
+      ctx.roundRect(x, y - h + 8, w, d + h - 8, 18);
+      ctx.fill();
+      ctx.stroke();
+
+      // Sunlit top facet
+      ctx.fillStyle = '#78716c';
+      ctx.beginPath();
+      ctx.roundRect(x + 6, y - h + 12, w - 12, d * 0.72, 14);
+      ctx.fill();
+
+      // Moss patch
+      ctx.fillStyle = '#4d7c0f';
+      ctx.beginPath();
+      ctx.arc(x + 18, y - h + 24, 9, 0, Math.PI * 2);
+      ctx.arc(x + 28, y - h + 20, 6, 0, Math.PI * 2);
+      ctx.fill();
       return;
     }
 
-    // Standard perimeter wall & flank stone barricades
-    const topColor = obs.kind === 'barricade' ? '#4a5270' : '#3e455e';
-    const faceColor = obs.kind === 'barricade' ? '#2c3246' : '#262b3d';
-    const capY = obs.kind === 'wall' && y === 0 ? 0 : y - h;
-    const capH = obs.kind === 'wall' && y === 0 ? d - h : d;
-    const faceY = capY + capH;
+    // Golden Hay Bale (destructible & ignitable!)
+    const flash = obs.hitFlash > 0;
+    ctx.fillStyle = flash ? '#fef9c3' : '#a16207';
+    ctx.fillRect(x, y + d - h, w, h);
+    ctx.fillStyle = flash ? '#ffffff' : '#eab308';
+    ctx.fillRect(x, y - h, w, d);
 
-    // South drop face
-    ctx.fillStyle = faceColor;
-    ctx.fillRect(x, faceY, w, h);
+    // Twine binding straps
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(x + 12, y - h, 5, d + h);
+    ctx.fillRect(x + w - 17, y - h, 5, d + h);
 
-    // Running-bond brick joints along south face for rich dungeon texture
-    ctx.strokeStyle = 'rgba(15, 16, 24, 0.45)';
-    ctx.lineWidth = 1.4;
-    if (h >= 18) {
-      const midY = faceY + h * 0.52;
-      ctx.beginPath();
-      ctx.moveTo(x, midY);
-      ctx.lineTo(x + w, midY);
-      ctx.stroke();
-
-      for (let bx = x + 36; bx < x + w; bx += 48) {
-        ctx.beginPath();
-        ctx.moveTo(bx, faceY);
-        ctx.lineTo(bx, midY);
-        ctx.stroke();
-      }
-      for (let bx = x + 16; bx < x + w; bx += 48) {
-        ctx.beginPath();
-        ctx.moveTo(bx, midY);
-        ctx.lineTo(bx, faceY + h);
-        ctx.stroke();
-      }
-    }
-
-    // Top masonry cap
-    ctx.fillStyle = topColor;
-    ctx.fillRect(x, capY, w, capH);
-
-    // Masonry stone block seams on top face
-    ctx.strokeStyle = 'rgba(17, 18, 26, 0.45)';
-    ctx.lineWidth = 1.6;
-    const step = 64;
-    if (w >= capH * 1.2) {
-      for (let bx = x + step; bx < x + w; bx += step) {
-        ctx.beginPath();
-        ctx.moveTo(bx, capY);
-        ctx.lineTo(bx, capY + capH);
-        ctx.stroke();
-      }
-    } else {
-      for (let by = capY + step; by < capY + capH; by += step) {
-        ctx.beginPath();
-        ctx.moveTo(x, by);
-        ctx.lineTo(x + w, by);
-        ctx.stroke();
-      }
-    }
-
-    // Crisp rim bevel highlighting wall edges
-    ctx.fillStyle = 'rgba(226, 232, 255, 0.14)';
-    ctx.fillRect(x + 1, capY + capH - 4, w - 2, 3);
-    ctx.fillStyle = 'rgba(255,255,255,0.08)';
-    ctx.fillRect(x + 1, capY + 1, w - 2, 3);
-
-    // Hand-inked outlines
-    ctx.strokeStyle = INK_COLOR;
-    ctx.lineWidth = 2.8;
-    ctx.strokeRect(x, capY, w, capH);
-    ctx.strokeRect(x, faceY, w, h);
+    ctx.strokeStyle = obs.burningTimer > 0 ? '#ef4444' : INK_COLOR;
+    ctx.lineWidth = 2.6;
+    ctx.strokeRect(x, y - h, w, d);
+    ctx.strokeRect(x, y + d - h, w, h);
   }
 
-  private drawBrazier(ctx: CanvasRenderingContext2D, b: Brazier): void {
-    const x = b.x;
-    const y = b.y;
-    const flicker = Math.sin(this.worldTime * 11 + b.phase);
-    const sway = Math.cos(this.worldTime * 7.5 + b.phase) * 2.5;
+  private drawPickup(ctx: CanvasRenderingContext2D, pk: SpellPickup): void {
+    const def = SPELL_DEFS[pk.spellId];
+    const bob = Math.sin(pk.bobPhase) * 5;
+    const x = pk.x;
+    const y = pk.y;
 
-    // Ground shadow
-    ctx.fillStyle = 'rgba(8, 9, 16, 0.5)';
+    ctx.save();
+    // Pulsing arcane ground ring
+    ctx.strokeStyle = def.color;
+    ctx.globalAlpha = 0.55 + Math.sin(pk.bobPhase) * 0.25;
+    ctx.lineWidth = 2.4;
     ctx.beginPath();
-    ctx.ellipse(x, y + 6, 18, 10, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Iron tripod base
-    ctx.strokeStyle = INK_COLOR;
-    ctx.lineWidth = 5;
-    ctx.beginPath();
-    ctx.moveTo(x - 11, y + 6);
-    ctx.lineTo(x - 6, y - 8);
-    ctx.moveTo(x + 11, y + 6);
-    ctx.lineTo(x + 6, y - 8);
+    ctx.ellipse(x, y + 6, 20, 10, 0, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Iron bowl
-    ctx.fillStyle = '#333849';
+    // Soft glow sprite
+    const glow =
+      pk.spellId === 'fireball'
+        ? this.fireGlowCanvas
+        : pk.spellId === 'freeze'
+          ? this.frostGlowCanvas
+          : this.waterGlowCanvas;
+    ctx.globalAlpha = 0.5;
+    ctx.drawImage(glow, x - 34, y - 38 + bob, 68, 68);
+    ctx.globalAlpha = 1;
+
+    // Floating rune orb / emblem
+    ctx.translate(x, y - 8 + bob);
+    ctx.fillStyle = def.color;
     ctx.strokeStyle = INK_COLOR;
     ctx.lineWidth = 2.6;
     ctx.beginPath();
-    ctx.ellipse(x, y - 10, 17, 9, 0, 0, Math.PI * 2);
+    ctx.arc(0, 0, 14, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
 
-    // Glowing embers inside bowl
-    ctx.fillStyle = '#ea580c';
-    ctx.beginPath();
-    ctx.ellipse(x, y - 11, 12, 6, 0, 0, Math.PI * 2);
-    ctx.fill();
+    // Inner elemental icon
+    ctx.fillStyle = def.accentColor;
+    if (pk.spellId === 'fireball') {
+      ctx.beginPath();
+      ctx.moveTo(0, -8);
+      ctx.quadraticCurveTo(8, 0, 0, 8);
+      ctx.quadraticCurveTo(-8, 0, 0, -8);
+      ctx.fill();
+    } else if (pk.spellId === 'freeze') {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(0, -7);
+      ctx.lineTo(0, 7);
+      ctx.moveTo(-7, 0);
+      ctx.lineTo(7, 0);
+      ctx.moveTo(-5, -5);
+      ctx.lineTo(5, 5);
+      ctx.moveTo(5, -5);
+      ctx.lineTo(-5, 5);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(0, -8);
+      ctx.quadraticCurveTo(7, 2, 0, 7);
+      ctx.quadraticCurveTo(-7, 2, 0, -8);
+      ctx.fill();
+    }
 
-    // Outer flame tongue
-    const fh = 24 + flicker * 4;
-    ctx.fillStyle = '#f97316';
-    ctx.strokeStyle = INK_COLOR;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(x - 11, y - 10);
-    ctx.quadraticCurveTo(x - 12, y - 24, x + sway, y - 10 - fh);
-    ctx.quadraticCurveTo(x + 12, y - 24, x + 11, y - 10);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
+    // Crisp pickup label
+    ctx.font = '700 11px "DM Sans", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.strokeStyle = '#141210';
+    ctx.lineWidth = 3.5;
+    ctx.strokeText(def.name, 0, -24);
+    ctx.fillStyle = '#faf6ec';
+    ctx.fillText(def.name, 0, -24);
+    ctx.restore();
+  }
 
-    // Bright gold flame core
-    ctx.fillStyle = '#fde047';
-    ctx.beginPath();
-    ctx.moveTo(x - 6, y - 11);
-    ctx.quadraticCurveTo(x - 5, y - 20, x + sway * 0.5, y - 11 - fh * 0.62);
-    ctx.quadraticCurveTo(x + 5, y - 20, x + 6, y - 11);
-    ctx.closePath();
-    ctx.fill();
+  private drawBearBreathTelegraphs(ctx: CanvasRenderingContext2D): void {
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (e.kind !== 'bear' || e.koTimer > 0) continue;
+      if (e.breathWindupTimer <= 0 && e.breathActiveTimer <= 0) continue;
+
+      const isActive = e.breathActiveTimer > 0;
+      const range = 225;
+      const half = 0.28;
+
+      ctx.save();
+      ctx.translate(e.x, e.y);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.arc(0, 0, range, e.breathAngle - half, e.breathAngle + half);
+      ctx.closePath();
+
+      ctx.fillStyle = isActive
+        ? 'rgba(249, 115, 22, 0.28)'
+        : 'rgba(239, 68, 68, 0.26)';
+      ctx.fill();
+      ctx.strokeStyle = isActive ? '#fde047' : '#ef4444';
+      ctx.lineWidth = 2.6;
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   private drawSpawnTelegraphs(ctx: CanvasRenderingContext2D): void {
     for (let i = 0; i < this.telegraphs.length; i++) {
       const t = this.telegraphs[i];
       const p = 1 - t.timer / t.duration;
-      const color =
-        t.kind === 'slime' ? '#34d399' : t.kind === 'wisp' ? '#fb7185' : '#a78bfa';
+      const color = t.kind === 'bear' ? '#f97316' : '#fef3c7';
 
       ctx.save();
       ctx.translate(t.x, t.y);
-      ctx.rotate(this.worldTime * 3.2);
-      ctx.globalAlpha = 0.25 + p * 0.7;
+      ctx.rotate(this.worldTime * 3);
+      ctx.globalAlpha = 0.3 + p * 0.6;
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2.6;
-
+      ctx.lineWidth = t.kind === 'bear' ? 3.5 : 2.5;
       const r = t.radius * (1.7 - p * 0.55);
       ctx.beginPath();
       ctx.arc(0, 0, r, 0, Math.PI * 2);
       ctx.stroke();
-
-      ctx.setLineDash([7, 7]);
-      ctx.beginPath();
-      ctx.arc(0, 0, r * 0.68, 0, Math.PI * 2);
-      ctx.stroke();
-
-      // Inner pulsing summon diamond
-      ctx.setLineDash([]);
-      ctx.fillStyle = color;
-      ctx.globalAlpha = 0.25 + p * 0.55;
-      const ds = 6 + p * 7;
-      ctx.beginPath();
-      ctx.moveTo(0, -ds);
-      ctx.lineTo(ds * 0.72, 0);
-      ctx.lineTo(0, ds);
-      ctx.lineTo(-ds * 0.72, 0);
-      ctx.closePath();
-      ctx.fill();
       ctx.restore();
     }
   }
@@ -1974,7 +2430,7 @@ export class ArcaneGameEngine {
       ctx.save();
       ctx.translate(g.x, g.y);
       ctx.globalAlpha = a;
-      ctx.fillStyle = '#48e5ff';
+      ctx.fillStyle = '#38bdf8';
       ctx.beginPath();
       ctx.ellipse(0, -10, 14, 18, 0, 0, Math.PI * 2);
       ctx.fill();
@@ -1991,17 +2447,10 @@ export class ArcaneGameEngine {
       ctx.save();
       ctx.translate(e.x, e.y + 4);
       ctx.strokeStyle = '#ef4444';
-      ctx.globalAlpha = 0.45 + p * 0.5;
-      ctx.lineWidth = 2.5;
+      ctx.globalAlpha = 0.5 + p * 0.45;
+      ctx.lineWidth = 2.6;
       ctx.beginPath();
-      ctx.ellipse(0, 0, e.radius * (1.5 - p * 0.35), e.radius * 0.9 * (1.5 - p * 0.35), 0, 0, Math.PI * 2);
-      ctx.stroke();
-
-      // Short aim lunge indicator line
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.lineTo(e.facingX * (e.radius + 26 * p), e.facingY * (e.radius + 26 * p));
+      ctx.ellipse(0, 0, e.radius * (1.45 - p * 0.3), e.radius * 0.85 * (1.45 - p * 0.3), 0, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
@@ -2015,17 +2464,14 @@ export class ArcaneGameEngine {
     ctx.save();
     ctx.translate(p.x, p.y);
 
-    // Contact shadow
-    ctx.fillStyle = 'rgba(8, 9, 16, 0.5)';
+    // Shadow
+    ctx.fillStyle = 'rgba(20, 18, 15, 0.42)';
     ctx.beginPath();
     ctx.ellipse(0, 10, 18, 8.5, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    if (blinkHide) {
-      ctx.globalAlpha = 0.55;
-    }
+    if (blinkHide) ctx.globalAlpha = 0.55;
 
-    // Wand drawn behind character when aiming upward
     if (Math.sin(p.aimAngle) < -0.15) {
       this.drawWand(ctx, p);
     }
@@ -2036,7 +2482,7 @@ export class ArcaneGameEngine {
 
     const flash = p.hitFlash > 0;
 
-    // Cloak body (vibrant royal indigo with crisp gold hem for strong hero separation)
+    // Cloak
     ctx.fillStyle = flash ? '#ffffff' : '#3d51a6';
     ctx.strokeStyle = INK_COLOR;
     ctx.lineWidth = 3;
@@ -2049,7 +2495,6 @@ export class ArcaneGameEngine {
     ctx.fill();
     ctx.stroke();
 
-    // Gold robe trim & scarf collar
     if (!flash) {
       ctx.strokeStyle = '#f0c665';
       ctx.lineWidth = 2.8;
@@ -2067,24 +2512,23 @@ export class ArcaneGameEngine {
       ctx.stroke();
     }
 
-    // Shadowed wizard face under hat brim
+    // Face
     ctx.fillStyle = flash ? '#ffffff' : '#13131f';
     ctx.beginPath();
     ctx.arc(0, -18, 10.5, 0, Math.PI * 2);
     ctx.fill();
 
-    // Glowing amber eyes tracking aim direction
     if (!flash) {
-      const lookX = Math.cos(p.aimAngle) * 3.5;
-      const lookY = Math.sin(p.aimAngle) * 1.8;
+      const lx = Math.cos(p.aimAngle) * 3.5;
+      const ly = Math.sin(p.aimAngle) * 1.8;
       ctx.fillStyle = '#fbbf24';
       ctx.beginPath();
-      ctx.ellipse(lookX - 3.6, -18 + lookY, 2.2, 2.8, 0, 0, Math.PI * 2);
-      ctx.ellipse(lookX + 3.6, -18 + lookY, 2.2, 2.8, 0, 0, Math.PI * 2);
+      ctx.ellipse(lx - 3.6, -18 + ly, 2.2, 2.8, 0, 0, Math.PI * 2);
+      ctx.ellipse(lx + 3.6, -18 + ly, 2.2, 2.8, 0, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Wide pointed wizard hat brim with soft top-lit edge
+    // Hat brim
     ctx.fillStyle = flash ? '#ffffff' : '#4052a6';
     ctx.strokeStyle = INK_COLOR;
     ctx.lineWidth = 3;
@@ -2094,22 +2538,13 @@ export class ArcaneGameEngine {
     ctx.stroke();
 
     if (!flash) {
-      ctx.strokeStyle = 'rgba(240, 198, 101, 0.5)';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.ellipse(0, -24, 19.5, 7, 0, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-
-    // Gold hat band
-    if (!flash) {
       ctx.fillStyle = '#f0c665';
       ctx.beginPath();
       ctx.ellipse(0, -25, 12.2, 4.8, 0, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Pointed wizard hat cone with secondary velocity lag
+    // Hat cone
     const tipX = p.hatLagX - facingRight * 5;
     const tipY = -52 + p.hatLagY * 0.5;
     ctx.fillStyle = flash ? '#ffffff' : '#394b9c';
@@ -2123,19 +2558,8 @@ export class ArcaneGameEngine {
     ctx.fill();
     ctx.stroke();
 
-    // Subtle specular seam highlight on hat
-    if (!flash) {
-      ctx.strokeStyle = 'rgba(186, 206, 255, 0.28)';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(-5, -28);
-      ctx.quadraticCurveTo(-3, -40, tipX * 0.75, -46);
-      ctx.stroke();
-    }
-
     ctx.restore();
 
-    // Wand drawn in front when aiming sideways/downward
     if (Math.sin(p.aimAngle) >= -0.15) {
       this.drawWand(ctx, p);
     }
@@ -2144,38 +2568,45 @@ export class ArcaneGameEngine {
   }
 
   private drawWand(ctx: CanvasRenderingContext2D, p: Player): void {
+    const active = this.wandSlots[this.activeWandIndex];
+    const color = active ? SPELL_DEFS[active.id].color : '#cbd5e1';
+    const glowSprite =
+      active?.id === 'fireball'
+        ? this.fireGlowCanvas
+        : active?.id === 'freeze'
+          ? this.frostGlowCanvas
+          : this.waterGlowCanvas;
+
     ctx.save();
     ctx.translate(0, -8);
     ctx.rotate(p.aimAngle);
     const recoil = p.castRecoil * 6;
 
-    // Carved oak wand shaft
     ctx.strokeStyle = INK_COLOR;
     ctx.lineWidth = 6.5;
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(10 - recoil, 0);
-    ctx.lineTo(29 - recoil, 0);
+    ctx.lineTo(30 - recoil, 0);
     ctx.stroke();
 
     ctx.strokeStyle = '#9a6337';
     ctx.lineWidth = 3.2;
     ctx.beginPath();
     ctx.moveTo(10 - recoil, 0);
-    ctx.lineTo(29 - recoil, 0);
+    ctx.lineTo(30 - recoil, 0);
     ctx.stroke();
 
-    // Floating arcane crystal tip
-    const cx = 33 - recoil;
+    const cx = 34 - recoil;
     const cy = Math.sin(this.worldTime * 5.2) * 1.4;
-    const glowR = 9 + p.wandGlow * 10;
+    const glowR = 14 + p.wandGlow * 10;
 
     ctx.save();
-    ctx.globalAlpha = 0.72 + p.wandGlow * 0.25;
-    ctx.drawImage(this.arcaneGlowCanvas, cx - glowR, cy - glowR, glowR * 2, glowR * 2);
+    ctx.globalAlpha = 0.6 + p.wandGlow * 0.3;
+    ctx.drawImage(glowSprite, cx - glowR, cy - glowR, glowR * 2, glowR * 2);
     ctx.restore();
 
-    ctx.fillStyle = p.wandGlow > 0.2 ? '#e0f2fe' : '#48e5ff';
+    ctx.fillStyle = color;
     ctx.strokeStyle = INK_COLOR;
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -2194,139 +2625,210 @@ export class ArcaneGameEngine {
     const isKo = e.koTimer > 0;
     const koRatio = isKo ? clamp(e.koTimer / e.koDuration, 0, 1) : 1;
     const flash = e.hitFlash > 0;
-    const hop = isKo ? 0 : Math.abs(Math.sin(e.hopPhase)) * (e.kind === 'wisp' ? 6 : 5);
+    const frozen = e.freezeTimer > 0;
+    const hop = isKo || frozen ? 0 : Math.abs(Math.sin(e.hopPhase)) * (e.kind === 'bear' ? 4 : 6);
+    const dirSign = e.facingX >= 0 ? 1 : -1;
 
     ctx.save();
     ctx.translate(e.x, e.y);
 
     // Shadow
-    ctx.fillStyle = `rgba(8, 9, 16, ${0.42 * koRatio})`;
+    ctx.fillStyle = `rgba(20, 18, 15, ${0.42 * koRatio})`;
     ctx.beginPath();
-    ctx.ellipse(0, e.radius * 0.55, e.radius * 0.92, e.radius * 0.42, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, e.radius * 0.58, e.radius * 0.96, e.radius * 0.42, 0, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.globalAlpha = koRatio;
-    const sx = e.squashX * (isKo ? 1 + (1 - koRatio) * 0.35 : 1);
-    const sy = e.squashY * (isKo ? Math.max(0.25, koRatio) : 1);
-    ctx.scale(sx, sy);
+    ctx.scale(e.squashX * dirSign, e.squashY);
     ctx.translate(0, -hop);
 
-    if (e.kind === 'slime') {
-      ctx.fillStyle = flash ? '#ffffff' : e.windupTimer > 0 ? '#10b981' : '#34d399';
-      ctx.strokeStyle = e.windupTimer > 0 ? '#ef4444' : INK_COLOR;
-      ctx.lineWidth = 2.8;
+    if (e.kind === 'wolf') {
+      const stride = Math.sin(e.hopPhase * 1.5) * 5;
+      // Running legs
+      ctx.strokeStyle = INK_COLOR;
+      ctx.lineWidth = 6;
+      ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(-e.radius, 6);
-      ctx.bezierCurveTo(-e.radius, -e.radius * 1.15, e.radius, -e.radius * 1.15, e.radius, 6);
-      ctx.quadraticCurveTo(0, e.radius * 0.65, -e.radius, 6);
+      ctx.moveTo(-10, 6);
+      ctx.lineTo(-14 - stride, 16);
+      ctx.moveTo(8, 6);
+      ctx.lineTo(12 + stride, 16);
+      ctx.stroke();
+
+      ctx.strokeStyle = flash ? '#ffffff' : '#44403c';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-10, 6);
+      ctx.lineTo(-14 - stride, 16);
+      ctx.moveTo(8, 6);
+      ctx.lineTo(12 + stride, 16);
+      ctx.stroke();
+
+      // Bushy wagging tail
+      const wag = Math.sin(e.hopPhase * 1.4) * 5;
+      ctx.fillStyle = flash ? '#ffffff' : '#57534e';
+      ctx.strokeStyle = INK_COLOR;
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(-15, -2);
+      ctx.quadraticCurveTo(-29, -10 + wag, -25, 3 + wag * 0.4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Sleek feral wolf torso
+      ctx.fillStyle = flash ? '#ffffff' : e.windupTimer > 0 ? '#6b5e54' : '#78716c';
+      ctx.beginPath();
+      ctx.ellipse(-2, -1, 20, 10.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Back ear
+      ctx.fillStyle = flash ? '#ffffff' : '#44403c';
+      ctx.beginPath();
+      ctx.moveTo(13, -12);
+      ctx.lineTo(17, -23);
+      ctx.lineTo(20, -11);
+      ctx.fill();
+      ctx.stroke();
+
+      // Ruff & head
+      ctx.fillStyle = flash ? '#ffffff' : '#57534e';
+      ctx.beginPath();
+      ctx.ellipse(12, -5, 11.5, 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Front ear
+      ctx.beginPath();
+      ctx.moveTo(5, -12);
+      ctx.lineTo(8, -24);
+      ctx.lineTo(13, -12);
+      ctx.fill();
+      ctx.stroke();
+
+      // Snout & fang hint
+      ctx.fillStyle = flash ? '#ffffff' : '#44403c';
+      ctx.beginPath();
+      ctx.moveTo(17, -8);
+      ctx.lineTo(29, -2);
+      ctx.lineTo(17, 3);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
 
       if (!flash) {
-        // Darker emerald bottom belly shading for jelly volume
-        ctx.fillStyle = 'rgba(6, 78, 59, 0.34)';
+        ctx.fillStyle = '#fef3c7';
         ctx.beginPath();
-        ctx.ellipse(0, 5, e.radius * 0.78, 5, 0, 0, Math.PI * 2);
+        ctx.moveTo(23, 0);
+        ctx.lineTo(25, 4);
+        ctx.lineTo(21, 1);
         ctx.fill();
 
-        // Glossy specular jelly sheen
-        ctx.fillStyle = 'rgba(236, 253, 245, 0.65)';
+        // Glowing amber eye
+        ctx.fillStyle = e.windupTimer > 0 ? '#ef4444' : '#fbbf24';
         ctx.beginPath();
-        ctx.ellipse(-6.5, -8.5, 5.5, 3.2, -0.42, 0, Math.PI * 2);
-        ctx.fill();
-
-        // Angry expressive eyes + subtle slanted brows
-        const lx = e.facingX * 3.5;
-        const ly = e.facingY * 1.8;
-        ctx.fillStyle = '#0f172a';
-        ctx.beginPath();
-        ctx.arc(-6 + lx, -0.5 + ly, 3.2, 0, Math.PI * 2);
-        ctx.arc(6 + lx, -0.5 + ly, 3.2, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.fillStyle = '#fef08a';
-        ctx.beginPath();
-        ctx.arc(-5.5 + lx, -1.2 + ly, 1.3, 0, Math.PI * 2);
-        ctx.arc(6.5 + lx, -1.2 + ly, 1.3, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.strokeStyle = '#064e3b';
-        ctx.lineWidth = 2;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(-9.5 + lx, -6 + ly);
-        ctx.lineTo(-3 + lx, -3.5 + ly);
-        ctx.moveTo(9.5 + lx, -6 + ly);
-        ctx.lineTo(3 + lx, -3.5 + ly);
-        ctx.stroke();
-      }
-    } else if (e.kind === 'wisp') {
-      // Drifting coral flame imp
-      ctx.fillStyle = flash ? '#ffffff' : '#fb7185';
-      ctx.strokeStyle = e.windupTimer > 0 ? '#fef08a' : INK_COLOR;
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.moveTo(-e.radius, 2);
-      ctx.quadraticCurveTo(-e.radius * 0.9, -e.radius * 1.45, 0, -e.radius * 1.55);
-      ctx.quadraticCurveTo(e.radius * 0.9, -e.radius * 1.45, e.radius, 2);
-      ctx.quadraticCurveTo(5, 11, 0, 5);
-      ctx.quadraticCurveTo(-5, 11, -e.radius, 2);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      if (!flash) {
-        ctx.fillStyle = '#fde68a';
-        ctx.beginPath();
-        ctx.arc(-4 + e.facingX * 2.5, -5, 2.5, 0, Math.PI * 2);
-        ctx.arc(4 + e.facingX * 2.5, -5, 2.5, 0, Math.PI * 2);
+        ctx.arc(15, -7, 2.3, 0, Math.PI * 2);
         ctx.fill();
       }
     } else {
-      // Stone Brute golem
-      ctx.fillStyle = flash ? '#ffffff' : '#5b4b7a';
-      ctx.strokeStyle = e.windupTimer > 0 ? '#ef4444' : INK_COLOR;
-      ctx.lineWidth = 3.2;
+      // MASSIVE EMBER BEAR BOSS
+      const bodyColor = flash ? '#ffffff' : e.breathWindupTimer > 0 || e.breathActiveTimer > 0 ? '#5c3322' : '#4a3225';
+
+      // Broad hunched shoulders & torso
+      ctx.fillStyle = bodyColor;
+      ctx.strokeStyle = e.breathWindupTimer > 0 ? '#ef4444' : INK_COLOR;
+      ctx.lineWidth = 3.6;
       ctx.beginPath();
-      ctx.roundRect(-e.radius * 0.95, -e.radius * 1.05, e.radius * 1.9, e.radius * 1.65, 9);
+      ctx.ellipse(-2, -6, 36, 28, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Heavy front paws
+      ctx.fillStyle = flash ? '#ffffff' : '#332018';
+      ctx.beginPath();
+      ctx.ellipse(16, 18, 12, 8, 0, 0, Math.PI * 2);
+      ctx.ellipse(-16, 18, 12, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Round bear head
+      ctx.fillStyle = flash ? '#ffffff' : '#523628';
+      ctx.beginPath();
+      ctx.arc(18, -22, 20, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Round ears
+      ctx.beginPath();
+      ctx.arc(6, -38, 7.5, 0, Math.PI * 2);
+      ctx.arc(28, -38, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Muzzle snout
+      ctx.fillStyle = flash ? '#ffffff' : '#855840';
+      ctx.beginPath();
+      ctx.ellipse(30, -18, 11, 8, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
 
       if (!flash) {
-        // Shoulder slabs
-        ctx.fillStyle = '#473c63';
+        // Fiery ember eyes & glowing breath maw
+        ctx.fillStyle = '#fb923c';
         ctx.beginPath();
-        ctx.roundRect(-e.radius * 1.15, -e.radius * 0.72, 12, 18, 4);
-        ctx.roundRect(e.radius * 1.15 - 12, -e.radius * 0.72, 12, 18, 4);
+        ctx.arc(22, -26, 3.4, 0, Math.PI * 2);
         ctx.fill();
-        ctx.stroke();
 
-        // Glowing chest rune crack
-        ctx.strokeStyle = e.windupTimer > 0 ? '#f87171' : '#c4b5fd';
-        ctx.lineWidth = 2.6;
+        ctx.fillStyle = '#fde047';
         ctx.beginPath();
-        ctx.moveTo(0, -10);
-        ctx.lineTo(-6, -1);
-        ctx.lineTo(6, 5);
-        ctx.stroke();
+        ctx.arc(22.5, -26.5, 1.5, 0, Math.PI * 2);
+        ctx.fill();
 
-        // Fierce visor eyes
-        ctx.fillStyle = '#fb7185';
-        ctx.fillRect(-9 + e.facingX * 2.5, -18, 6, 4);
-        ctx.fillRect(3 + e.facingX * 2.5, -18, 6, 4);
+        // Dark nose
+        ctx.fillStyle = '#1c1917';
+        ctx.beginPath();
+        ctx.ellipse(37, -20, 4.2, 3, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (e.breathWindupTimer > 0 || e.breathActiveTimer > 0) {
+          ctx.fillStyle = '#fb923c';
+          ctx.beginPath();
+          ctx.arc(34, -12, 5.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     }
 
     ctx.restore();
 
-    // Crisp compact HP bar above damaged non-KO enemies
-    if (!isKo && e.hp < e.maxHp) {
-      const bw = e.radius * 1.8;
+    // Status overlays (unflipped)
+    if (frozen && !isKo) {
+      ctx.save();
+      ctx.translate(e.x, e.y - 4);
+      ctx.fillStyle = 'rgba(125, 211, 252, 0.45)';
+      ctx.strokeStyle = '#e0f2fe';
+      ctx.lineWidth = 2.6;
+      const s = e.radius * 1.15;
+      ctx.beginPath();
+      ctx.roundRect(-s, -s * 1.05, s * 2, s * 1.9, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    } else if (e.wetTimer > 0 && !isKo) {
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(e.x + e.radius * 0.65, e.y - e.radius * 0.9, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Small HP bar above damaged wolves
+    if (!isKo && e.kind === 'wolf' && e.hp < e.maxHp) {
+      const bw = 34;
       const bh = 5;
       const bx = e.x - bw / 2;
-      const by = e.y - e.radius * 1.5 - 10;
-      ctx.fillStyle = '#13151e';
+      const by = e.y - e.radius - 16;
+      ctx.fillStyle = '#161311';
       ctx.fillRect(bx - 1, by - 1, bw + 2, bh + 2);
       ctx.fillStyle = '#ef4444';
       ctx.fillRect(bx, by, bw * clamp(e.hp / e.maxHp, 0, 1), bh);
@@ -2336,15 +2838,22 @@ export class ArcaneGameEngine {
   private drawProjectiles(ctx: CanvasRenderingContext2D): void {
     for (let i = 0; i < this.projectiles.length; i++) {
       const b = this.projectiles[i];
+      const def = SPELL_DEFS[b.spellId];
+      const glow =
+        b.spellId === 'fireball'
+          ? this.fireGlowCanvas
+          : b.spellId === 'freeze'
+            ? this.frostGlowCanvas
+            : this.waterGlowCanvas;
 
-      // Luminous ribbon trail (fast alpha compositing)
       if (b.trail.length > 1) {
         ctx.save();
         ctx.lineCap = 'round';
         for (let t = 1; t < b.trail.length; t++) {
           const ratio = t / b.trail.length;
-          ctx.strokeStyle = ratio > 0.55 ? `rgba(72, 229, 255, ${ratio * 0.72})` : `rgba(139, 92, 246, ${ratio * 0.58})`;
-          ctx.lineWidth = b.radius * 1.9 * ratio;
+          ctx.strokeStyle = def.color;
+          ctx.globalAlpha = ratio * 0.58;
+          ctx.lineWidth = b.radius * 1.8 * ratio;
           ctx.beginPath();
           ctx.moveTo(b.trail[t - 1].x, b.trail[t - 1].y);
           ctx.lineTo(b.trail[t].x, b.trail[t].y);
@@ -2353,17 +2862,15 @@ export class ArcaneGameEngine {
         ctx.restore();
       }
 
-      // Outer arcane halo (blitted from cached sprite)
-      const haloR = b.radius * 3.1;
+      const haloR = b.radius * 3.0;
       ctx.save();
-      ctx.globalAlpha = 0.78;
-      ctx.drawImage(this.arcaneGlowCanvas, b.x - haloR, b.y - haloR, haloR * 2, haloR * 2);
+      ctx.globalAlpha = 0.72;
+      ctx.drawImage(glow, b.x - haloR, b.y - haloR, haloR * 2, haloR * 2);
       ctx.restore();
 
-      // Solid bolt core with dark ink rim
-      ctx.fillStyle = '#e0f2fe';
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 2.2;
+      ctx.fillStyle = def.accentColor;
+      ctx.strokeStyle = def.outlineColor;
+      ctx.lineWidth = 2.6;
       ctx.beginPath();
       ctx.arc(b.x, b.y, b.radius, 0, Math.PI * 2);
       ctx.fill();
@@ -2375,7 +2882,7 @@ export class ArcaneGameEngine {
     ctx.save();
     for (let i = 0; i < this.ambientMotes.length; i++) {
       const m = this.ambientMotes[i];
-      ctx.globalAlpha = m.alpha * (0.65 + Math.sin(this.worldTime * 2.5 + m.phase) * 0.35);
+      ctx.globalAlpha = m.alpha * (0.65 + Math.sin(this.worldTime * 2 + m.phase) * 0.35);
       ctx.fillStyle = m.color;
       ctx.beginPath();
       ctx.arc(m.x, m.y, m.size, 0, Math.PI * 2);
@@ -2392,8 +2899,8 @@ export class ArcaneGameEngine {
       const f = this.floatingTexts[i];
       const alpha = clamp(f.life / (f.maxLife * 0.6), 0, 1);
       ctx.globalAlpha = alpha;
-      ctx.font = `700 ${Math.round(16 * f.scale)}px "JetBrains Mono", monospace`;
-      ctx.strokeStyle = '#11121a';
+      ctx.font = `700 ${Math.round(15 * f.scale)}px "JetBrains Mono", monospace`;
+      ctx.strokeStyle = '#141210';
       ctx.lineWidth = 4;
       ctx.strokeText(f.text, f.x, f.y);
       ctx.fillStyle = f.color;
@@ -2403,29 +2910,22 @@ export class ArcaneGameEngine {
   }
 
   private drawReticle(ctx: CanvasRenderingContext2D, x: number, y: number): void {
+    const active = this.wandSlots[this.activeWandIndex];
+    const color = active ? SPELL_DEFS[active.id].color : '#fef3c7';
+
     ctx.save();
     ctx.translate(x, y);
-    ctx.strokeStyle = 'rgba(224, 242, 254, 0.9)';
+    ctx.strokeStyle = 'rgba(255, 250, 235, 0.92)';
     ctx.lineWidth = 2;
-
     const r = 10 + this.player.castRecoil * 5;
     ctx.beginPath();
     ctx.arc(0, 0, r, 0, Math.PI * 2);
     ctx.stroke();
 
-    ctx.fillStyle = '#48e5ff';
+    ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.arc(0, 0, 2.6, 0, Math.PI * 2);
+    ctx.arc(0, 0, 3, 0, Math.PI * 2);
     ctx.fill();
-
-    // Four fine diamond crosshair ticks
-    for (let i = 0; i < 4; i++) {
-      const a = (i * Math.PI) / 2;
-      ctx.beginPath();
-      ctx.moveTo(Math.cos(a) * (r + 2), Math.sin(a) * (r + 2));
-      ctx.lineTo(Math.cos(a) * (r + 7), Math.sin(a) * (r + 7));
-      ctx.stroke();
-    }
     ctx.restore();
   }
 }

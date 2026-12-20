@@ -3,7 +3,7 @@ interface TitleScreenProps {
   onStart: () => void;
 }
 
-const TITLE_ART_URL = '/src/assets/images/title_bg_1797792959216.jpg';
+const TITLE_ART_URL = '/src/assets/images/title_bg_meadow_1797795007270.jpg';
 
 export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
   return (
@@ -17,7 +17,7 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
       {/* Illustrated Magicraft-inspired key art backdrop */}
       <img
         src={TITLE_ART_URL}
-        alt="Hooded wizard casting an arcane bolt inside a stone sanctuary courtyard"
+        alt="Hooded wizard holding fire, ice, and water runes in a golden wheat field beside a pond, feral wolves, and an ember bear"
         referrerPolicy="no-referrer"
         className="pointer-events-none absolute inset-0 h-full w-full object-cover object-center"
       />
@@ -139,7 +139,7 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
       {/* Single flat, borderless control-hint line in the bottom safe margin */}
       <footer className="relative z-10 px-8 pb-6 text-xs tracking-wide text-[#d4cfc3]/85 sm:px-14 md:px-20">
         <p className="whitespace-nowrap">
-          WASD Move · Mouse Aim · Left-Click Cast · Shift Dash · Esc Pause
+          WASD Move · Click Cast · Tab Wand · Shift Dash · Esc Pause
         </p>
       </footer>
     </div>

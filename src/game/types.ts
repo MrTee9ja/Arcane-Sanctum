@@ -1,8 +1,19 @@
-export type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'gameover';
+export type GamePhase = 'title' | 'playing' | 'paused' | 'wand' | 'victory' | 'gameover';
 
-export type ObstacleKind = 'wall' | 'pillar' | 'crate' | 'barricade';
+export type SpellId = 'fireball' | 'freeze' | 'waterball';
 
-export type EnemyKind = 'slime' | 'wisp' | 'brute';
+export type TileState =
+  | 'wheat'
+  | 'burning'
+  | 'charred'
+  | 'water'
+  | 'ice'
+  | 'dry_bed'
+  | 'dirt';
+
+export type ObstacleKind = 'fence' | 'boulder' | 'haybale';
+
+export type EnemyKind = 'wolf' | 'bear';
 
 export interface Vec2 {
   x: number;
@@ -19,21 +30,55 @@ export interface Rect {
 export interface Obstacle extends Rect {
   id: string;
   kind: ObstacleKind;
-  /** Visual extruded height in pixels for 2.5D top-down wall depth. */
   height: number;
   destructible: boolean;
   hp: number;
   maxHp: number;
   hitFlash: number;
-  /** Optional rune tint for carved pillars. */
-  runeColor?: string;
+  burningTimer: number;
 }
 
-export interface Brazier {
+export interface SpellItem {
+  uid: string;
+  id: SpellId;
+}
+
+export interface SpellDef {
+  id: SpellId;
+  name: string;
+  shortDesc: string;
+  damage: number;
+  speed: number;
+  radius: number;
+  cooldown: number;
+  knockback: number;
+  maxLife: number;
+  aoeRadius: number;
+  color: string;
+  accentColor: string;
+  outlineColor: string;
+}
+
+export interface SpellPickup {
+  uid: string;
+  spellId: SpellId;
   x: number;
   y: number;
-  phase: number;
-  radius: number;
+  bobPhase: number;
+  collected: boolean;
+}
+
+export interface FieldTile {
+  col: number;
+  row: number;
+  state: TileState;
+  burnTimer: number;
+  burnSpreadTimer: number;
+  seed: number;
+  /** True if originally part of a lake patch (visual rim & refill context). */
+  isLakeOrigin: boolean;
+  /** Brief flash when a tile changes elemental state. */
+  flashTimer: number;
 }
 
 export interface Player {
@@ -47,6 +92,10 @@ export interface Player {
   maxHp: number;
   invulnTimer: number;
   hitFlash: number;
+  burnTimer: number;
+  burnTickTimer: number;
+  wetTimer: number;
+  onIce: boolean;
   castCooldown: number;
   castMaxCooldown: number;
   castBufferTimer: number;
@@ -62,9 +111,9 @@ export interface Player {
   squashY: number;
   hatLagX: number;
   hatLagY: number;
-  /** Trailing ghost health shown behind ruby pips/bar. */
   ghostHp: number;
   wandGlow: number;
+  wandGlowColor: string;
 }
 
 export interface Enemy {
@@ -84,21 +133,29 @@ export interface Enemy {
   hopPhase: number;
   facingX: number;
   facingY: number;
-  /** Steering side bias (-1 or 1) so chasers flow cleanly around pillars. */
   avoidBias: number;
-  /** Attack windup state for visible telegraphing. */
+  /** Elemental status effects on enemy */
+  burnTimer: number;
+  burnTickTimer: number;
+  freezeTimer: number;
+  wetTimer: number;
+  /** Melee / breath attack state */
   windupTimer: number;
   windupDuration: number;
   attackCooldown: number;
   lungeTimer: number;
   lungeDirX: number;
   lungeDirY: number;
-  /** Non-null during KO topple/dissolve animation before removal. */
+  /** Bear-only fire breath cone attack */
+  breathWindupTimer: number;
+  breathActiveTimer: number;
+  breathCooldown: number;
+  breathAngle: number;
+  breathSweepDir: number;
   koTimer: number;
   koDuration: number;
   squashX: number;
   squashY: number;
-  /** Subtle curve phase for flanker wisps. */
   orbitPhase: number;
 }
 
@@ -114,6 +171,7 @@ export interface SpawnTelegraph {
 
 export interface Projectile {
   id: number;
+  spellId: SpellId;
   x: number;
   y: number;
   prevX: number;
@@ -123,6 +181,7 @@ export interface Projectile {
   radius: number;
   damage: number;
   knockback: number;
+  aoeRadius: number;
   life: number;
   maxLife: number;
   trail: Array<{ x: number; y: number }>;
@@ -164,14 +223,23 @@ export interface HudSnapshot {
   elapsedSeconds: number;
   damageTaken: number;
   waveBanner: string | null;
-  spellName: string;
+  pickupToast: string | null;
+  wandSlots: ReadonlyArray<SpellItem | null>;
+  activeWandIndex: number;
+  inventory: ReadonlyArray<SpellItem>;
+  playerBurning: boolean;
+  playerWet: boolean;
+  bossHp: number;
+  bossMaxHp: number;
+  bossName: string | null;
+  bossFrozen: boolean;
+  bossBurning: boolean;
 }
 
 export interface WaveConfig {
   wave: number;
-  slimes: number;
-  wisps: number;
-  brutes: number;
+  wolves: number;
+  bears: number;
   spawnInterval: number;
   maxConcurrent: number;
   speedMult: number;
