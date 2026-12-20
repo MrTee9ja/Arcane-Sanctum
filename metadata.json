@@ -1,0 +1,6 @@
+{
+  "name": "Arcane Sanctum",
+  "description": "A top-down spell-casting arena action game with hand-inked dark fantasy visuals, responsive mouse-aimed magic, particle bursts, and tactical stone arena cover.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
