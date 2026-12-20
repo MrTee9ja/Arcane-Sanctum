@@ -139,7 +139,7 @@ export function TitleScreen({ bestScore, onStart }: TitleScreenProps) {
       {/* Single flat, borderless control-hint line in the bottom safe margin */}
       <footer className="relative z-10 px-8 pb-6 text-xs tracking-wide text-[#d4cfc3]/85 sm:px-14 md:px-20">
         <p className="whitespace-nowrap">
-          WASD Move · Click Cast · Tab Wand · Shift Dash · Esc Pause
+          Left Stick / WASD Move · Right Stick / Click Cast · Drag Spells to Wand · Dash
         </p>
       </footer>
     </div>

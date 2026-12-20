@@ -23,15 +23,17 @@ import {
   segmentIntersectsAABB,
 } from './physics';
 import {
+  INVENTORY_SLOT_COUNT,
   PLAYER_CONFIG,
+  addItemToInventory,
   applyDamageToPlayer,
   buildWaveQueue,
+  countInventoryItems,
+  createEmptyInventory,
   createStarterWand,
   findNextOccupiedSlot,
   getWaveConfig,
-  moveInventoryToWandSlot,
-  moveWandSlotToInventory,
-  swapWandSlots,
+  moveSpellBetweenContainers,
 } from './rules';
 
 test('clampDeltaTime clamps spikes and invalid values', () => {
@@ -104,38 +106,88 @@ test('enemy elemental combos produce burn, freeze, deep freeze, shatter, and ste
   assert.ok(douse.wetTimer > 0);
 });
 
-test('5-slot wand crafting and inventory move/swap operations preserve items', () => {
+test('10-slot inventory and 5-slot wand drag-and-drop moves and swaps preserve items', () => {
   const wand = createStarterWand();
   assert.equal(wand.length, 5);
   assert.equal(wand[0]?.id, 'fireball');
 
-  const inv = [
-    { uid: 'f-1', id: 'freeze' as const },
-    { uid: 'w-1', id: 'waterball' as const },
-  ];
+  let inv = createEmptyInventory();
+  assert.equal(inv.length, INVENTORY_SLOT_COUNT);
+  assert.equal(inv.length, 10);
 
-  // Move Freeze into slot 1
-  const s1 = moveInventoryToWandSlot(inv, wand, 'f-1', 1);
+  const a1 = addItemToInventory(inv, { uid: 'f-1', id: 'freeze' });
+  assert.equal(a1.placedIndex, 0);
+  const a2 = addItemToInventory(a1.inventory, { uid: 'w-1', id: 'waterball' });
+  assert.equal(a2.placedIndex, 1);
+  inv = a2.inventory;
+  assert.equal(countInventoryItems(inv), 2);
+
+  // Drag Freeze from inventory box 0 -> wand slot 1
+  const s1 = moveSpellBetweenContainers(
+    inv,
+    wand,
+    { kind: 'inventory', index: 0 },
+    { kind: 'wand', index: 1 },
+  );
+  assert.equal(s1.changed, true);
   assert.equal(s1.wandSlots[1]?.id, 'freeze');
-  assert.equal(s1.inventory.length, 1);
+  assert.equal(s1.inventory[0], null);
 
-  // Move Water Ball into occupied slot 0 -> displaces starter Fireball back to inventory
-  const s2 = moveInventoryToWandSlot(s1.inventory, s1.wandSlots, 'w-1', 0);
+  // Drag Water Ball from inventory box 1 -> occupied wand slot 0 (swaps Fireball back to box 1)
+  const s2 = moveSpellBetweenContainers(
+    s1.inventory,
+    s1.wandSlots,
+    { kind: 'inventory', index: 1 },
+    { kind: 'wand', index: 0 },
+  );
   assert.equal(s2.wandSlots[0]?.id, 'waterball');
-  assert.equal(s2.inventory[0]?.id, 'fireball');
+  assert.equal(s2.inventory[1]?.id, 'fireball');
 
   // Cyclic wand slot stepping skips empty slots
   assert.equal(findNextOccupiedSlot(s2.wandSlots, 0), 1);
   assert.equal(findNextOccupiedSlot(s2.wandSlots, 1), 0);
 
-  // Swap and remove back to inventory
-  const swapped = swapWandSlots(s2.wandSlots, 0, 4);
-  assert.equal(swapped[4]?.id, 'waterball');
-  assert.equal(swapped[0], null);
+  // Drag within inventory (box 1 -> box 9)
+  const s3 = moveSpellBetweenContainers(
+    s2.inventory,
+    s2.wandSlots,
+    { kind: 'inventory', index: 1 },
+    { kind: 'inventory', index: 9 },
+  );
+  assert.equal(s3.inventory[1], null);
+  assert.equal(s3.inventory[9]?.id, 'fireball');
 
-  const removed = moveWandSlotToInventory(s2.inventory, swapped, 4);
-  assert.equal(removed.wandSlots[4], null);
-  assert.equal(removed.inventory.length, 2);
+  // Drag within wand (slot 0 -> slot 4)
+  const s4 = moveSpellBetweenContainers(
+    s3.inventory,
+    s3.wandSlots,
+    { kind: 'wand', index: 0 },
+    { kind: 'wand', index: 4 },
+  );
+  assert.equal(s4.wandSlots[4]?.id, 'waterball');
+  assert.equal(s4.wandSlots[0], null);
+
+  // Drag wand slot 4 -> inventory box 0
+  const s5 = moveSpellBetweenContainers(
+    s4.inventory,
+    s4.wandSlots,
+    { kind: 'wand', index: 4 },
+    { kind: 'inventory', index: 0 },
+  );
+  assert.equal(s5.wandSlots[4], null);
+  assert.equal(s5.inventory[0]?.id, 'waterball');
+  assert.equal(countInventoryItems(s5.inventory), 2);
+
+  // Full inventory guard rejects 11th pickup without overwriting slots
+  let full = createEmptyInventory();
+  for (let i = 0; i < 10; i++) {
+    const res = addItemToInventory(full, { uid: `fill-${i}`, id: 'fireball' });
+    assert.equal(res.placedIndex, i);
+    full = res.inventory;
+  }
+  const overflow = addItemToInventory(full, { uid: 'overflow', id: 'freeze' });
+  assert.equal(overflow.placedIndex, -1);
+  assert.equal(countInventoryItems(overflow.inventory), 10);
 });
 
 test('player spawn, fences, obstacles, and wave boss queues are valid', () => {

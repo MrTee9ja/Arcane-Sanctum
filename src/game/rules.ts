@@ -1,6 +1,7 @@
-import type { EnemyKind, SpellDef, SpellId, SpellItem, WaveConfig } from './types';
+import type { EnemyKind, SpellDef, SpellId, SpellItem, SpellSlotRef, WaveConfig } from './types';
 
 export const WAND_SLOT_COUNT = 5;
+export const INVENTORY_SLOT_COUNT = 10;
 
 export const SPELL_DEFS: Record<SpellId, SpellDef> = {
   fireball: {
@@ -138,6 +139,72 @@ export function createStarterWand(): Array<SpellItem | null> {
   ];
 }
 
+export function createEmptyInventory(): Array<SpellItem | null> {
+  return Array.from({ length: INVENTORY_SLOT_COUNT }, () => null);
+}
+
+export function countInventoryItems(inventory: ReadonlyArray<SpellItem | null>): number {
+  let count = 0;
+  for (let i = 0; i < inventory.length; i++) {
+    if (inventory[i] !== null) count++;
+  }
+  return count;
+}
+
+export function addItemToInventory(
+  inventory: ReadonlyArray<SpellItem | null>,
+  item: SpellItem,
+): { inventory: Array<SpellItem | null>; placedIndex: number } {
+  const next = [...inventory];
+  const emptyIdx = next.findIndex((slot) => slot === null);
+  if (emptyIdx === -1) {
+    return { inventory: next, placedIndex: -1 };
+  }
+  next[emptyIdx] = item;
+  return { inventory: next, placedIndex: emptyIdx };
+}
+
+/**
+ * Pure helper to move or swap a spell between any two inventory/wand slots.
+ * Handles: inventory -> wand, wand -> inventory, inventory -> inventory, wand -> wand.
+ */
+export function moveSpellBetweenContainers(
+  inventory: ReadonlyArray<SpellItem | null>,
+  wandSlots: ReadonlyArray<SpellItem | null>,
+  from: SpellSlotRef,
+  to: SpellSlotRef,
+): { inventory: Array<SpellItem | null>; wandSlots: Array<SpellItem | null>; changed: boolean } {
+  const nextInv = [...inventory];
+  const nextWand = [...wandSlots];
+
+  if (from.kind === to.kind && from.index === to.index) {
+    return { inventory: nextInv, wandSlots: nextWand, changed: false };
+  }
+
+  const fromArr = from.kind === 'inventory' ? nextInv : nextWand;
+  const toArr = to.kind === 'inventory' ? nextInv : nextWand;
+
+  if (
+    from.index < 0 ||
+    from.index >= fromArr.length ||
+    to.index < 0 ||
+    to.index >= toArr.length
+  ) {
+    return { inventory: nextInv, wandSlots: nextWand, changed: false };
+  }
+
+  const sourceItem = fromArr[from.index];
+  if (!sourceItem) {
+    return { inventory: nextInv, wandSlots: nextWand, changed: false };
+  }
+
+  const targetItem = toArr[to.index];
+  toArr[to.index] = sourceItem;
+  fromArr[from.index] = targetItem;
+
+  return { inventory: nextInv, wandSlots: nextWand, changed: true };
+}
+
 /**
  * Pure helper to advance the wand to the next occupied slot cyclically.
  */
@@ -152,44 +219,6 @@ export function findNextOccupiedSlot(
     if (slots[idx] !== null) return idx;
   }
   return 0;
-}
-
-export function moveInventoryToWandSlot(
-  inventory: ReadonlyArray<SpellItem>,
-  wandSlots: ReadonlyArray<SpellItem | null>,
-  itemUid: string,
-  targetSlot: number,
-): { inventory: SpellItem[]; wandSlots: Array<SpellItem | null> } {
-  const itemIdx = inventory.findIndex((s) => s.uid === itemUid);
-  if (itemIdx === -1 || targetSlot < 0 || targetSlot >= wandSlots.length) {
-    return { inventory: [...inventory], wandSlots: [...wandSlots] };
-  }
-  const nextInv = [...inventory];
-  const nextSlots = [...wandSlots];
-  const [picked] = nextInv.splice(itemIdx, 1);
-  const displaced = nextSlots[targetSlot];
-  nextSlots[targetSlot] = picked;
-  if (displaced) {
-    nextInv.push(displaced);
-  }
-  return { inventory: nextInv, wandSlots: nextSlots };
-}
-
-export function moveWandSlotToInventory(
-  inventory: ReadonlyArray<SpellItem>,
-  wandSlots: ReadonlyArray<SpellItem | null>,
-  sourceSlot: number,
-): { inventory: SpellItem[]; wandSlots: Array<SpellItem | null> } {
-  if (sourceSlot < 0 || sourceSlot >= wandSlots.length) {
-    return { inventory: [...inventory], wandSlots: [...wandSlots] };
-  }
-  const item = wandSlots[sourceSlot];
-  if (!item) {
-    return { inventory: [...inventory], wandSlots: [...wandSlots] };
-  }
-  const nextSlots = [...wandSlots];
-  nextSlots[sourceSlot] = null;
-  return { inventory: [...inventory, item], wandSlots: nextSlots };
 }
 
 export function swapWandSlots(

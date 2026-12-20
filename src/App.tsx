@@ -2,10 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { GameHud } from './components/GameHud';
 import { StatusModal } from './components/StatusModal';
 import { TitleScreen } from './components/TitleScreen';
-import { WandModal } from './components/WandModal';
 import { ArcaneGameEngine } from './game/engine';
-import { MAX_WAVES, PLAYER_CONFIG, createStarterWand, loadBestScore } from './game/rules';
-import type { HudSnapshot } from './game/types';
+import {
+  MAX_WAVES,
+  PLAYER_CONFIG,
+  createEmptyInventory,
+  createStarterWand,
+  loadBestScore,
+} from './game/rules';
+import type { HudSnapshot, SpellSlotRef } from './game/types';
 
 function createInitialHud(): HudSnapshot {
   return {
@@ -28,7 +33,7 @@ function createInitialHud(): HudSnapshot {
     pickupToast: null,
     wandSlots: createStarterWand(),
     activeWandIndex: 0,
-    inventory: [],
+    inventory: createEmptyInventory(),
     playerBurning: false,
     playerWet: false,
     bossHp: 0,
@@ -79,10 +84,6 @@ export default function App() {
     engineRef.current?.pauseGame();
   }, []);
 
-  const handleOpenWand = useCallback(() => {
-    engineRef.current?.openWand();
-  }, []);
-
   const handleTitle = useCallback(() => {
     engineRef.current?.returnToTitle();
   }, []);
@@ -91,16 +92,20 @@ export default function App() {
     engineRef.current?.toggleMute();
   }, []);
 
-  const handleEquip = useCallback((uid: string, slot: number) => {
-    engineRef.current?.equipFromInventory(uid, slot);
+  const handleMoveSpell = useCallback((from: SpellSlotRef, to: SpellSlotRef) => {
+    engineRef.current?.moveSpell(from, to);
   }, []);
 
-  const handleUnequip = useCallback((slot: number) => {
-    engineRef.current?.unequipWandSlot(slot);
+  const handleMoveStick = useCallback((dx: number, dy: number) => {
+    engineRef.current?.setMoveStick(dx, dy);
   }, []);
 
-  const handleSwap = useCallback((from: number, to: number) => {
-    engineRef.current?.swapWandSlots(from, to);
+  const handleAimStick = useCallback((dx: number, dy: number, active: boolean) => {
+    engineRef.current?.setAimStick(dx, dy, active);
+  }, []);
+
+  const handleDash = useCallback(() => {
+    engineRef.current?.triggerDash();
   }, []);
 
   const isStatusModalOpen =
@@ -112,9 +117,7 @@ export default function App() {
         ref={canvasRef}
         data-testid="game-canvas"
         tabIndex={0}
-        className={`block h-full w-full outline-none ${
-          hud.phase === 'playing' ? 'cursor-none' : 'cursor-default'
-        }`}
+        className="block h-full w-full outline-none cursor-crosshair"
       />
 
       {hud.phase === 'title' && (
@@ -127,19 +130,10 @@ export default function App() {
           onToggleMute={handleToggleMute}
           onPause={handlePause}
           onRestart={handleStart}
-          onOpenWand={handleOpenWand}
-        />
-      )}
-
-      {hud.phase === 'wand' && (
-        <WandModal
-          wandSlots={hud.wandSlots}
-          activeWandIndex={hud.activeWandIndex}
-          inventory={hud.inventory}
-          onEquipFromInventory={handleEquip}
-          onUnequipSlot={handleUnequip}
-          onSwapSlots={handleSwap}
-          onClose={handleResume}
+          onMoveSpell={handleMoveSpell}
+          onMoveStick={handleMoveStick}
+          onAimStick={handleAimStick}
+          onDash={handleDash}
         />
       )}
 

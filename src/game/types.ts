@@ -1,4 +1,4 @@
-export type GamePhase = 'title' | 'playing' | 'paused' | 'wand' | 'victory' | 'gameover';
+export type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'gameover';
 
 export type SpellId = 'fireball' | 'freeze' | 'waterball';
 
@@ -41,6 +41,13 @@ export interface Obstacle extends Rect {
 export interface SpellItem {
   uid: string;
   id: SpellId;
+}
+
+export type SpellContainerKind = 'inventory' | 'wand';
+
+export interface SpellSlotRef {
+  kind: SpellContainerKind;
+  index: number;
 }
 
 export interface SpellDef {
@@ -226,7 +233,7 @@ export interface HudSnapshot {
   pickupToast: string | null;
   wandSlots: ReadonlyArray<SpellItem | null>;
   activeWandIndex: number;
-  inventory: ReadonlyArray<SpellItem>;
+  inventory: ReadonlyArray<SpellItem | null>;
   playerBurning: boolean;
   playerWet: boolean;
   bossHp: number;

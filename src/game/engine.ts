@@ -38,17 +38,17 @@ import {
   MAX_WAVES,
   PLAYER_CONFIG,
   SPELL_DEFS,
+  addItemToInventory,
   applyDamageToPlayer,
   buildWaveQueue,
   calculateKillScore,
+  createEmptyInventory,
   createStarterWand,
   findNextOccupiedSlot,
   getWaveConfig,
   loadBestScore,
-  moveInventoryToWandSlot,
-  moveWandSlotToInventory,
+  moveSpellBetweenContainers,
   saveBestScore,
-  swapWandSlots,
 } from './rules';
 import type {
   DashGhost,
@@ -65,6 +65,7 @@ import type {
   SpellId,
   SpellItem,
   SpellPickup,
+  SpellSlotRef,
 } from './types';
 
 const INK_COLOR = '#161311';
@@ -128,10 +129,11 @@ export class ArcaneGameEngine {
   private dashGhosts: DashGhost[] = [];
   private ambientMotes: AmbientMote[] = [];
 
-  // 1 Wand (5 programmable slots) + Spell Inventory
+  // 1 Wand (5 programmable slots) + 10-slot live Spell Inventory
   private wandSlots: Array<SpellItem | null> = createStarterWand();
   private activeWandIndex = 0;
-  private inventory: SpellItem[] = [];
+  private inventory: Array<SpellItem | null> = createEmptyInventory();
+  private fullInvToastCooldown = 0;
 
   // Progression
   private nextId = 1;
@@ -150,7 +152,7 @@ export class ArcaneGameEngine {
   private waveTransitionTimer = 0;
   private defeatDelayTimer = 0;
 
-  // Input state
+  // Input state (desktop keyboard/mouse + mobile twin-stick touch controls)
   private readonly keysHeld = new Set<string>();
   private mouseDown = false;
   private mouseScreenX = 0;
@@ -158,6 +160,11 @@ export class ArcaneGameEngine {
   private mouseWorldX = PLAYER_SPAWN.x + 120;
   private mouseWorldY = PLAYER_SPAWN.y;
   private pointerActive = false;
+  private moveStickX = 0;
+  private moveStickY = 0;
+  private aimStickX = 0;
+  private aimStickY = 0;
+  private aimStickActive = false;
 
   constructor(canvas: HTMLCanvasElement, onHudChange: (snapshot: HudSnapshot) => void) {
     this.canvas = canvas;
@@ -221,7 +228,7 @@ export class ArcaneGameEngine {
   }
 
   resumeGame(): void {
-    if (this.phase !== 'paused' && this.phase !== 'wand') return;
+    if (this.phase !== 'paused') return;
     this.clearHeldInputs();
     this.phase = 'playing';
     this.needsStaticRedraw = true;
@@ -238,25 +245,9 @@ export class ArcaneGameEngine {
     this.emitHud(true);
   }
 
-  openWand(): void {
-    if (this.phase !== 'playing' && this.phase !== 'paused') return;
-    this.clearHeldInputs();
-    this.phase = 'wand';
-    this.needsStaticRedraw = true;
-    this.syncBodyState();
-    this.emitHud(true);
-  }
-
-  toggleWand(): void {
-    if (this.phase === 'wand') {
-      this.resumeGame();
-    } else if (this.phase === 'playing') {
-      this.openWand();
-    }
-  }
-
-  equipFromInventory(itemUid: string, targetSlot: number): void {
-    const res = moveInventoryToWandSlot(this.inventory, this.wandSlots, itemUid, targetSlot);
+  moveSpell(from: SpellSlotRef, to: SpellSlotRef): void {
+    const res = moveSpellBetweenContainers(this.inventory, this.wandSlots, from, to);
+    if (!res.changed) return;
     this.inventory = res.inventory;
     this.wandSlots = res.wandSlots;
     this.ensureActiveSlotValid();
@@ -264,18 +255,38 @@ export class ArcaneGameEngine {
     this.emitHud(true);
   }
 
-  unequipWandSlot(slotIndex: number): void {
-    const res = moveWandSlotToInventory(this.inventory, this.wandSlots, slotIndex);
-    this.inventory = res.inventory;
-    this.wandSlots = res.wandSlots;
-    this.ensureActiveSlotValid();
-    this.emitHud(true);
+  setMoveStick(dx: number, dy: number): void {
+    const mag = Math.hypot(dx, dy);
+    if (mag > 1) {
+      this.moveStickX = dx / mag;
+      this.moveStickY = dy / mag;
+    } else {
+      this.moveStickX = dx;
+      this.moveStickY = dy;
+    }
   }
 
-  swapWandSlots(fromSlot: number, toSlot: number): void {
-    this.wandSlots = swapWandSlots(this.wandSlots, fromSlot, toSlot);
-    this.ensureActiveSlotValid();
-    this.emitHud(true);
+  setAimStick(dx: number, dy: number, active: boolean): void {
+    this.aimStickActive = active;
+    if (active) {
+      const mag = Math.hypot(dx, dy);
+      if (mag > 0.001) {
+        this.aimStickX = dx / mag;
+        this.aimStickY = dy / mag;
+        this.player.aimAngle = Math.atan2(this.aimStickY, this.aimStickX);
+      }
+      this.pointerActive = false;
+      this.sfx.unlock();
+    } else {
+      this.aimStickX = 0;
+      this.aimStickY = 0;
+    }
+  }
+
+  triggerDash(): void {
+    if (this.phase !== 'playing') return;
+    this.sfx.unlock();
+    this.player.dashBufferTimer = PLAYER_CONFIG.dashBufferWindow;
   }
 
   private ensureActiveSlotValid(): void {
@@ -306,12 +317,7 @@ export class ArcaneGameEngine {
   }
 
   private syncBodyState(): void {
-    const bodyState =
-      this.phase === 'victory'
-        ? 'gameover'
-        : this.phase === 'wand'
-          ? 'paused'
-          : this.phase;
+    const bodyState = this.phase === 'victory' ? 'gameover' : this.phase;
     document.body.dataset.state = bodyState;
   }
 
@@ -328,7 +334,8 @@ export class ArcaneGameEngine {
 
     this.wandSlots = createStarterWand();
     this.activeWandIndex = 0;
-    this.inventory = [];
+    this.inventory = createEmptyInventory();
+    this.fullInvToastCooldown = 0;
 
     this.player = {
       x: PLAYER_SPAWN.x,
@@ -424,6 +431,11 @@ export class ArcaneGameEngine {
   private clearHeldInputs(): void {
     this.keysHeld.clear();
     this.mouseDown = false;
+    this.moveStickX = 0;
+    this.moveStickY = 0;
+    this.aimStickX = 0;
+    this.aimStickY = 0;
+    this.aimStickActive = false;
   }
 
   private screenToWorld(clientX: number, clientY: number): { x: number; y: number } {
@@ -483,8 +495,8 @@ export class ArcaneGameEngine {
   private handleKeyDown = (e: KeyboardEvent): void => {
     const code = e.code;
     if (
-      ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'Tab'].includes(code) &&
-      (this.phase === 'playing' || this.phase === 'title' || this.phase === 'wand')
+      ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code) &&
+      (this.phase === 'playing' || this.phase === 'title')
     ) {
       e.preventDefault();
     }
@@ -501,15 +513,8 @@ export class ArcaneGameEngine {
       return;
     }
 
-    if ((code === 'Tab' || code === 'KeyI') && !e.repeat) {
-      this.toggleWand();
-      return;
-    }
-
     if ((code === 'Escape' || code === 'KeyP') && !e.repeat) {
-      if (this.phase === 'wand') {
-        this.resumeGame();
-      } else if (this.phase === 'playing') {
+      if (this.phase === 'playing') {
         this.pauseGame();
       } else if (this.phase === 'paused') {
         this.resumeGame();
@@ -518,9 +523,7 @@ export class ArcaneGameEngine {
     }
 
     if (code === 'KeyR' && !e.repeat) {
-      if (this.phase !== 'wand') {
-        this.startNewGame();
-      }
+      this.startNewGame();
       return;
     }
 
@@ -906,17 +909,25 @@ export class ArcaneGameEngine {
       }
     }
 
-    // Input direction
-    let ix = 0;
-    let iy = 0;
+    // Input direction (keyboard + left virtual joystick)
+    let ix = this.moveStickX;
+    let iy = this.moveStickY;
     if (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp')) iy -= 1;
     if (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown')) iy += 1;
     if (this.keysHeld.has('KeyA') || this.keysHeld.has('ArrowLeft')) ix -= 1;
     if (this.keysHeld.has('KeyD') || this.keysHeld.has('ArrowRight')) ix += 1;
 
-    const inputDir = normalizeVec(ix, iy);
+    const rawMag = Math.hypot(ix, iy);
+    const inputDir =
+      rawMag > 1
+        ? { x: ix / rawMag, y: iy / rawMag }
+        : rawMag > 0.08
+          ? { x: ix, y: iy }
+          : { x: 0, y: 0 };
 
-    if (this.pointerActive) {
+    if (this.aimStickActive && (this.aimStickX !== 0 || this.aimStickY !== 0)) {
+      p.aimAngle = Math.atan2(this.aimStickY, this.aimStickX);
+    } else if (this.pointerActive) {
       p.aimAngle = Math.atan2(this.mouseWorldY - p.y, this.mouseWorldX - p.x);
     } else if (inputDir.x !== 0 || inputDir.y !== 0) {
       p.aimAngle = Math.atan2(inputDir.y, inputDir.x);
@@ -983,7 +994,8 @@ export class ArcaneGameEngine {
     p.squashX += (1 - p.squashX) * squashRecover;
     p.squashY += (1 - p.squashY) * squashRecover;
 
-    const wantsCast = this.mouseDown || this.keysHeld.has('Space') || p.castBufferTimer > 0;
+    const wantsCast =
+      this.mouseDown || this.aimStickActive || this.keysHeld.has('Space') || p.castBufferTimer > 0;
     if (wantsCast && p.castCooldown <= 0 && p.dashTimer <= 0) {
       this.castFromWand();
     }
@@ -991,15 +1003,24 @@ export class ArcaneGameEngine {
 
   private updatePickups(dt: number): void {
     const p = this.player;
+    this.fullInvToastCooldown = Math.max(0, this.fullInvToastCooldown - dt);
     for (let i = 0; i < this.pickups.length; i++) {
       const pk = this.pickups[i];
       if (pk.collected) continue;
       pk.bobPhase += dt * 3.4;
 
       if (distance(p.x, p.y, pk.x, pk.y) <= p.radius + 26) {
+        const added = addItemToInventory(this.inventory, { uid: pk.uid, id: pk.spellId });
+        if (added.placedIndex === -1) {
+          if (this.fullInvToastCooldown <= 0) {
+            this.fullInvToastCooldown = 2.0;
+            this.triggerPickupToast('Inventory full (10/10)');
+          }
+          continue;
+        }
         pk.collected = true;
+        this.inventory = added.inventory;
         const def = SPELL_DEFS[pk.spellId];
-        this.inventory.push({ uid: pk.uid, id: pk.spellId });
         this.sfx.playPickup();
         this.particles.burst(pk.x, pk.y, 16, {
           colors: [def.color, def.accentColor, '#ffffff'],
@@ -1021,7 +1042,7 @@ export class ArcaneGameEngine {
           maxLife: 1.0,
           scale: 1.05,
         });
-        this.triggerPickupToast(`Picked up ${def.name} · Press Tab to open Wand`);
+        this.triggerPickupToast(`+${def.name} · Drag onto wand`);
         this.emitHud(true);
       }
     }
@@ -1962,9 +1983,15 @@ export class ArcaneGameEngine {
     // 10. Floating damage & reaction labels
     this.drawFloatingTexts(ctx);
 
-    // 11. Reticle
-    if (this.phase === 'playing' && this.pointerActive) {
-      this.drawReticle(ctx, this.mouseWorldX, this.mouseWorldY);
+    // 11. Reticle (mouse cursor OR directional stick reticle ahead of wizard)
+    if (this.phase === 'playing') {
+      if (this.aimStickActive) {
+        const rx = this.player.x + Math.cos(this.player.aimAngle) * 110;
+        const ry = this.player.y + Math.sin(this.player.aimAngle) * 110;
+        this.drawReticle(ctx, rx, ry);
+      } else if (this.pointerActive) {
+        this.drawReticle(ctx, this.mouseWorldX, this.mouseWorldY);
+      }
     }
 
     ctx.restore();
